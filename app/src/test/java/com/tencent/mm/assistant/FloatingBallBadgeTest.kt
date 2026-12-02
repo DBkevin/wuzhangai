@@ -185,4 +185,125 @@ class FloatingBallBadgeTest {
         val json = JSONObject(report.toJson())
         assertEquals("peek", json.getString("mode"))
     }
+
+    // ------------------------------------------------------------ TRI-02 档案卡增量字段
+
+    @Test
+    fun `archive parses remain deduct summary and ai summary brief`() {
+        val json = """
+            {
+              "action": "show_hint",
+              "request_id": "req-tri02",
+              "archive": {
+                "customer_no": "261127624598",
+                "name": "张*",
+                "available_points": "300",
+                "his_bound": true,
+                "remain_deduct_summary": [
+                  {"item_name": "超光子全模式", "remain_count": 2},
+                  {"item_name": "水光针", "remain_count": 1}
+                ],
+                "ai_summary_brief": "客户咨询超光子，电话 138****1234，已确认周六到店"
+              }
+            }
+        """.trimIndent()
+        val response = CenterResponse.parse(json)
+        assertNotNull(response)
+        val archive = response!!.archive
+        assertNotNull(archive)
+        assertEquals(2, archive!!.remainDeductSummary.size)
+        assertEquals("超光子全模式", archive.remainDeductSummary[0].itemName)
+        assertEquals(2, archive.remainDeductSummary[0].remainCount)
+        assertEquals("水光针", archive.remainDeductSummary[1].itemName)
+        assertEquals("客户咨询超光子，电话 138****1234，已确认周六到店", archive.aiSummaryBrief)
+    }
+
+    @Test
+    fun `archive remain deduct skips blank name and non positive count`() {
+        val json = """
+            {
+              "action": "show_hint",
+              "request_id": "req-tri02-skip",
+              "archive": {
+                "customer_no": "261127624599",
+                "name": "李*",
+                "available_points": "0",
+                "his_bound": true,
+                "remain_deduct_summary": [
+                  {"item_name": "已做完", "remain_count": 0},
+                  {"item_name": "负数", "remain_count": -3},
+                  {"item_name": "", "remain_count": 5},
+                  {"item_name": "  ", "remain_count": 4},
+                  {"project_name": "历史写法", "remain": 2}
+                ]
+              }
+            }
+        """.trimIndent()
+        val archive = CenterResponse.parse(json)!!.archive!!
+        assertEquals(1, archive.remainDeductSummary.size)
+        assertEquals("历史写法", archive.remainDeductSummary[0].itemName)
+        assertEquals(2, archive.remainDeductSummary[0].remainCount)
+    }
+
+    @Test
+    fun `archive remain deduct is capped at six`() {
+        val items = (1..9).joinToString(",") { """{"item_name":"项目$it","remain_count":$it}""" }
+        val json = """
+            {
+              "action": "show_hint",
+              "request_id": "req-tri02-cap",
+              "archive": {
+                "customer_no": "261127624600",
+                "name": "王*",
+                "available_points": "0",
+                "his_bound": true,
+                "remain_deduct_summary": [$items]
+              }
+            }
+        """.trimIndent()
+        val archive = CenterResponse.parse(json)!!.archive!!
+        assertEquals(6, archive.remainDeductSummary.size)
+        assertEquals("项目6", archive.remainDeductSummary[5].itemName)
+    }
+
+    @Test
+    fun `archive without new fields keeps legacy defaults`() {
+        val json = """
+            {
+              "action": "show_hint",
+              "request_id": "req-tri02-legacy",
+              "archive": {
+                "customer_no": "261127624601",
+                "name": "孙*",
+                "available_points": "12",
+                "his_bound": false
+              }
+            }
+        """.trimIndent()
+        val archive = CenterResponse.parse(json)!!.archive!!
+        assertEquals(emptyList<Any>(), archive.remainDeductSummary)
+        assertNull(archive.aiSummaryBrief)
+        assertEquals("261127624601", archive.customerNo)
+        assertEquals("12", archive.availablePoints)
+    }
+
+    @Test
+    fun `archive ai summary brief is capped at 140 chars`() {
+        val long = "客".repeat(200)
+        val json = """
+            {
+              "action": "show_hint",
+              "request_id": "req-tri02-long",
+              "archive": {
+                "customer_no": "261127624602",
+                "name": "钱*",
+                "available_points": "0",
+                "his_bound": true,
+                "ai_summary_brief": "$long"
+              }
+            }
+        """.trimIndent()
+        val archive = CenterResponse.parse(json)!!.archive!!
+        assertEquals(140, archive.aiSummaryBrief!!.length)
+    }
 }

@@ -84,6 +84,10 @@
     <string name="overlay_asset_points_fmt">可用积分：%1$s · 可用订金：%2$s</string>
     <string name="overlay_asset_phone_fmt">手机号：%1$s</string>
     <string name="overlay_asset_visit_fmt">最近到院：%1$s</string>
+    <!-- TRI-02：悬浮球档案卡补齐「待核销余次」与「夜间 AI 摘要」（仅内存渲染，不落盘） -->
+    <string name="overlay_asset_remain_fmt">待核销：%1$s</string>
+    <string name="overlay_asset_remain_item_fmt">%1$s ×%2$d</string>
+    <string name="overlay_asset_ai_summary_fmt">AI摘要：%1$s</string>
     <string name="overlay_asset_no_archive">尚未关联岚时档案：请先点开对方微信头像进入资料页，再点悬浮球一键建入岚时</string>
     <string name="overlay_phone_none">未识别到可补录的手机号（需顾客在聊天中发出 11 位手机号）</string>
     <string name="overlay_phone_conflict_tip">写入前会自动查重；若该号码已挂在其他老档案上会立即拦截</string>

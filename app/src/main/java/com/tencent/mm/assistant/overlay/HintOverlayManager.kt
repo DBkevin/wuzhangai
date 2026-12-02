@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -700,6 +701,25 @@ class HintOverlayManager(
         archive.lastVisitAt?.takeIf { it.isNotBlank() }?.let {
             wrap.addView(rowView(appContext.getString(R.string.overlay_asset_visit_fmt, it), null))
         }
+        // TRI-02：岚时待核销余次（1 行紧凑展示，超出省略号，绝不撑爆悬浮窗高度）。
+        if (archive.remainDeductSummary.isNotEmpty()) {
+            val summary = archive.remainDeductSummary.joinToString(" · ") { item ->
+                appContext.getString(R.string.overlay_asset_remain_item_fmt, item.itemName, item.remainCount)
+            }
+            wrap.addView(
+                compactRow(appContext.getString(R.string.overlay_asset_remain_fmt, summary), maxLines = 1),
+            )
+        }
+        // TRI-02：夜间 AI 沟通摘要（最多 2 行，超出省略号；中控已脱敏）。
+        val aiSummaryBrief = archive.aiSummaryBrief?.takeIf { it.isNotBlank() }
+        if (aiSummaryBrief != null) {
+            wrap.addView(
+                compactRow(
+                    appContext.getString(R.string.overlay_asset_ai_summary_fmt, aiSummaryBrief),
+                    maxLines = 2,
+                ),
+            )
+        }
         val actions = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4), 0, 0)
@@ -857,6 +877,20 @@ class HintOverlayManager(
             row.addView(copyButton(copyText))
         }
         return row
+    }
+
+    /**
+     * TRI-02：档案卡紧凑信息行（不可复制、不弹剪贴板），最多 [maxLines] 行，超出用省略号收尾。
+     *
+     * 仅内存渲染：文本既不写 `SharedPreferences`，也不进 `SafeLogger`，离开微信随悬浮窗一起销毁。
+     */
+    private fun compactRow(text: String, maxLines: Int): TextView = TextView(appContext).apply {
+        this.text = text
+        setTextColor(0xFFE8E8E8.toInt())
+        textSize = 12f
+        setPadding(0, dp(2), 0, dp(2))
+        this.maxLines = maxLines
+        ellipsize = TextUtils.TruncateAt.END
     }
 
     /** 琥珀色警示行：用于「岚时未建档」等不可复制的强提醒。 */

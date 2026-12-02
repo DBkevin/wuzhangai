@@ -149,7 +149,23 @@ data class ArchiveSeat(
     val name: String,
 )
 
-/** 悬浮球面板「档案与资产」结构化数据（中控已脱敏）。 */
+/**
+ * TRI-02：待核销项目余次的一条（与 PC 端 `HubCard360` 的
+ * `remain_deduct_summary[].item_name / remain_count` 字符级一致）。
+ *
+ * 纯内存渲染，**严禁**写入 `SharedPreferences` 或 `SafeLogger`。
+ */
+data class RemainDeductItem(
+    val itemName: String,
+    val remainCount: Int,
+)
+
+/**
+ * 悬浮球面板「档案与资产」结构化数据（中控已脱敏）。
+ *
+ * TRI-02 增量字段（`remainDeductSummary` / `aiSummaryBrief`）均带默认值，
+ * 旧版中控不下发时解析结果与旧行为 100% 一致。
+ */
 data class ArchiveCard(
     val customerNo: String,
     val name: String,
@@ -163,6 +179,10 @@ data class ArchiveCard(
     val seats: List<ArchiveSeat>,
     val lastVisitAt: String?,
     val hisBound: Boolean,
+    /** TRI-02：岚时待核销余次（最多 6 条，已过滤 `remain_count <= 0`）。 */
+    val remainDeductSummary: List<RemainDeductItem> = emptyList(),
+    /** TRI-02：夜间 AI 沟通摘要（最多 140 字，中控已做手机号脱敏）。 */
+    val aiSummaryBrief: String? = null,
 )
 
 data class Candidate(
@@ -220,6 +240,12 @@ data class CenterResponse(
 
         /** 引流运营候选上限（中控已截断到 30，这里再兜一层）。 */
         private const val MAX_OPERATORS = 30
+
+        /** TRI-02：悬浮球待核销余次最多展示 6 条（与后端 archiveRemainDeductLimit 对齐）。 */
+        private const val MAX_REMAIN_DEDUCT = 6
+
+        /** TRI-02：AI 摘要最多 140 字符（后端已截断到 120 字 + 省略号，这里再兜一层）。 */
+        private const val MAX_AI_SUMMARY = 140
 
         fun parse(json: String): CenterResponse? = try {
             val root = JSONObject(json)
@@ -364,7 +390,38 @@ data class CenterResponse(
                 seats = seats,
                 lastVisitAt = obj.optStringOrNull("last_visit_at")?.take(MAX_TEXT),
                 hisBound = obj.optBoolean("his_bound", false),
+                remainDeductSummary = parseRemainDeduct(obj.optJSONArray("remain_deduct_summary")),
+                aiSummaryBrief = obj.optStringOrNull("ai_summary_brief")?.take(MAX_AI_SUMMARY),
             )
+        }
+
+        /**
+         * TRI-02：解析 `remain_deduct_summary`。
+         *
+         * 越界防御：最多取 [MAX_REMAIN_DEDUCT] 条；跳过空项目名、跳过 `remain_count <= 0`。
+         * 字段名同时兼容 `item_name/remain_count` 与历史的 `project_name/remain`。
+         */
+        private fun parseRemainDeduct(arr: JSONArray?): List<RemainDeductItem> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<RemainDeductItem>(MAX_REMAIN_DEDUCT)
+            var i = 0
+            while (i < arr.length() && out.size < MAX_REMAIN_DEDUCT) {
+                val item = arr.optJSONObject(i)
+                i++
+                if (item == null) continue
+                val name = item.optStringOrNull("item_name")?.take(MAX_TEXT)
+                    ?: item.optStringOrNull("project_name")?.take(MAX_TEXT)
+                    ?: continue
+                if (name.isBlank()) continue
+                val count = if (item.has("remain_count") && !item.isNull("remain_count")) {
+                    item.optInt("remain_count", 0)
+                } else {
+                    item.optInt("remain", 0)
+                }
+                if (count <= 0) continue
+                out.add(RemainDeductItem(itemName = name.trim(), remainCount = count))
+            }
+            return out
         }
 
         private fun JSONObject.optStringOrNull(key: String): String? {
