@@ -10,6 +10,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import com.tencent.mm.assistant.R
 import com.tencent.mm.assistant.core.AccessibilityNodeTree
+import com.tencent.mm.assistant.core.ChatMessage
 import com.tencent.mm.assistant.core.ChatScreenDetector
 import com.tencent.mm.assistant.core.ExtractResult
 import com.tencent.mm.assistant.core.ProfileInfo
@@ -72,6 +73,8 @@ open class WeChatReadService : AccessibilityService() {
     private var lastChatReadStatus: ReadStatus = ReadStatus.PARTIAL
     private var lastChatSessionKey: String = ""
     private var lastChatWechatId: String? = null
+    /** 最近一次单聊里从顾客气泡读到的手机号（内存瞬态，供进入资料页时兜底匹配）。 */
+    private var lastChatPhone: String? = null
     private val phoneRegex = Regex("""(?<!\d)(1[3-9]\d{9})(?!\d)""")
 
     /** 上一次成功读取到的微信号，避免重复扫描「我」页。 */
@@ -168,6 +171,7 @@ open class WeChatReadService : AccessibilityService() {
         lastChatReadStatus = ReadStatus.PARTIAL
         lastChatSessionKey = ""
         lastChatWechatId = null
+        lastChatPhone = null
         lastSelfNickname = WechatLifecycleRules.selfNicknameAfterLeavingWechat(lastSelfNickname)
         wechatIdScanDone = false
         lastWechatIdScanAt = 0L
@@ -296,7 +300,7 @@ open class WeChatReadService : AccessibilityService() {
                 linkedTitle = linkedTitle,
                 profileTags = profile.tags,
                 profileRegion = profile.region,
-                phone = profile.phones.firstOrNull(),
+                phone = profile.phones.firstOrNull() ?: lastChatPhone,
                 sessionKey = sessionKey,
             ),
         )
@@ -432,6 +436,7 @@ open class WeChatReadService : AccessibilityService() {
                 lastChatReadStatus = ReadStatus.PARTIAL
                 lastChatSessionKey = ""
                 lastChatWechatId = null
+                lastChatPhone = null
                 lastPeekSignature = null
                 lastSelfNickname = null
                 if (currentForegroundSessionKey != null) {
@@ -445,7 +450,7 @@ open class WeChatReadService : AccessibilityService() {
 
             is ExtractResult.TitleUnreadable -> {
                 captureSelfNickname(root)
-                applyChat(null, result.recentMessages, ReadStatus.PARTIAL, result.sessionKey)
+                applyChat(null, result.recentMessages, ReadStatus.PARTIAL, result.sessionKey, result.messages)
             }
 
             is ExtractResult.MessagesObfuscated -> {
@@ -455,7 +460,7 @@ open class WeChatReadService : AccessibilityService() {
 
             is ExtractResult.Success -> {
                 captureSelfNickname(root)
-                applyChat(result.title, result.recentMessages, ReadStatus.FULL, result.sessionKey)
+                applyChat(result.title, result.recentMessages, ReadStatus.FULL, result.sessionKey, result.messages)
             }
         }
     }
@@ -465,6 +470,7 @@ open class WeChatReadService : AccessibilityService() {
         messages: List<String>,
         readStatus: ReadStatus,
         sessionKey: String,
+        structured: List<ChatMessage> = emptyList(),
     ) {
         val application = app ?: return
         if (currentForegroundSessionKey != sessionKey) {
@@ -478,6 +484,12 @@ open class WeChatReadService : AccessibilityService() {
         lastChatMessages = messages
         lastChatReadStatus = readStatus
         lastChatSessionKey = sessionKey
+        val customerTexts = if (structured.isNotEmpty()) {
+            structured.filter { it.sender == "other" }.map { it.text }
+        } else {
+            messages
+        }
+        lastChatPhone = extractPhone(customerTexts).takeIf { it.isNotBlank() }
         val knownWechatId = title?.let { application.wechatIdByTitle[it] }
         lastChatWechatId = knownWechatId
         if (title != null) {
@@ -529,7 +541,7 @@ open class WeChatReadService : AccessibilityService() {
             profileTags = profile?.tags ?: emptyList(),
             profileRegion = profile?.region,
             // WP-28：把资料页电话/描述栏读到的手机号一并回传，供中控实时查重。
-            contactPhone = profile?.phones?.firstOrNull(),
+            contactPhone = profile?.phones?.firstOrNull() ?: lastChatPhone,
             mode = "peek",
         )
         application.centerClient.report(report) { response ->
@@ -599,7 +611,7 @@ open class WeChatReadService : AccessibilityService() {
                         linkedTitle = linkedTitle,
                         profileTags = profile.tags,
                         profileRegion = profile.region,
-                        phone = profile.phones.firstOrNull(),
+                        phone = profile.phones.firstOrNull() ?: lastChatPhone,
                         sessionKey = sessionKey,
                     ),
                 )
@@ -621,7 +633,7 @@ open class WeChatReadService : AccessibilityService() {
                     selfNickname = lastSelfNickname,
                     profileTags = profile.tags,
                     profileRegion = profile.region,
-                    contactPhone = profile.phones.firstOrNull(),
+                    contactPhone = profile.phones.firstOrNull() ?: lastChatPhone,
                     mode = "open_profile",
                 )
                 sendOpenReport(report, sessionKey, title, "profile")

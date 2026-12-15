@@ -451,7 +451,9 @@ class HintOverlayManager(
             return true
         }
 
-        if (response.action == CenterAction.NO_MATCH) {
+        // 带具体 hint 的错误/失败/未匹配说明不要自动消失，员工需要时间阅读和截图；
+        // 只有没有任何说明的空 no_match 才短暂展示后自动收起。
+        if (response.action == CenterAction.NO_MATCH && response.hint.isNullOrBlank()) {
             scheduleAutoDismiss()
         }
         return true

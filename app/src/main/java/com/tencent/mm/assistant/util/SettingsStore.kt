@@ -164,7 +164,9 @@ class SettingsStore(context: Context) {
         const val MIN_OPACITY = 30
         const val MAX_OPACITY = 100
 
-        const val DEFAULT_MAX_MESSAGES = 5
+        // 默认 20：手机号等关键信息常在最近几条之前，N=5 会漏掉顾客刚发的手机号，
+        // 导致中控无法做手机号自动匹配/补录。
+        const val DEFAULT_MAX_MESSAGES = 20
         const val MIN_MESSAGES = 1
         const val MAX_MESSAGES = 20
 
