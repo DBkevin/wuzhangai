@@ -239,3 +239,34 @@
   - `minishop-backend/internal/kf/center_service.go`：`handleChat` / `handleProfile` / `resolveChatCustomers` / `findExisting` / `pendingPhoneFor` / `supplementHisPhone` / `handlePeek`
   - `minishop-backend/internal/lanshi/dossier_create.go`：`CheckOrFindExistingDossier` / `GetBelongsDict` / `FindDeveloperIDByName`
   - `minishop-backend/internal/lanshi/dossier_update.go`：`UpdateDossierPhone` / `fetchCustomerDossierForm` / `submitDossierUpdate`
+
+---
+
+## 8. 补充发现（2026-12-15 15:30）：卡片里的「开发[郭红阳]」不是岚时当前开发人
+
+实测：岚时后台当前开发人显示为 **李贝贝**，但悬浮窗「档案与资产」仍显示「归属：开发[郭红阳]」。
+
+**根因（显示语义错位，不是 App 渲染错误）**：
+
+1. `center_service.go` 的 `archiveCard()` 只读本机 MySQL 的 `hub_customer_belongs` 席位：
+   ```go
+   s.DB.Where("hub_customer_id = ?", hubID).Order("id ASC").Find(&seats)
+   // ArchiveSeat{Role: seat.BelongRole, Name: seat.StaffName}
+   ```
+2. App 的 `HintOverlayManager.kt` 只是把 `archive.seats` 原样拼成「归属：开发[...]」。
+3. 这个本地 `develop` 席位并不等于岚时 `customerDossierPro.belongDevelopId`：
+   - `internal/service/hub_his_daily_sync.go` 的 `syncSeats(..., includeDevelop=false)` 回刷时**故意跳过 develop 席位**（首建档死保），只有新建档案时 `includeDevelop=true`；
+   - `internal/wechatmgr/sync_worker.go` 新建本地档案时，把微信同步数据里的 `EmployeeName` 写成本地 develop 席位（`assigned_by=wechat_mgr`），它不一定是岚时当前开发人；
+   - 点同步服务 `HubHISSyncService` 只同步积分/订金/余次等资产，不同步席位。
+4. 生产只读核对（按该顾客档案）：
+   - 本地 `hub_customer_belongs`：`belong_role=develop, staff_name=郭红阳, assigned_by=wechat_mgr, assigned_at=2026-11-05`；
+   - 该记录 `his_user_id` 已绑定，但本地没有保存岚时 `belongDevelopId` / `developName` 快照；`archiveCard` 也没有实时拉取岚时开发人。
+
+**结论**：本地 `hub_customer_belongs.develop` 是「首建档/业绩归属席位」，用于保护期与归属告警；岚时 `belongDevelopId` 是「岚时当前开发人」。当前卡片把前者当成后者展示，且按首建档死保规则永不回刷，所以岚时改成李贝贝后，卡片仍会一直显示郭红阳。
+
+**建议修复顺序（需产品确认口径）**：
+
+1. **P0 显示修正（不动本地归属）**：`archiveCard` 对有 `his_user_id` 的档案，从岚时 `customerInfo.BELONG.developName` / `getDossierSnapshot().Seats` 取当前开发人，作为新可选字段 `his_develop_name`（或 `his_seats`）下发；App 单独显示「岚时开发人：李贝贝」。本地 `seats` 保留并明确标成「中枢归属开发：郭红阳」（或不再和岚时字段混用同一个「开发」标签）。`GetDossierSnapshot` 调用加 1–2 秒超时并降级回本地，不能让面板读取被岚时拖死。
+2. **P1 统一口径**：确认业务上「保护期/业绩归属」用本地首建档席位，还是跟随岚时 `belongDevelopId`；若让本地跟随岚时，需要改 `syncSeats(includeDevelop=false)` 的规则并写 `hub_customer_belong_logs` 审计，**不能直接覆盖**。
+3. **P1 文档修订**：`13-WP27` 中“展示岚时档案详情卡（开发/运营/顾问）”与当前实现的本地席位口径对齐；写清两者区别。
+4. **补充**：前面 §4 的 `UpdateDossierDeveloper`（写入岚时开发人）与本节「读对岚时开发人」是两件事，必须分别修复；只加写接口而不改显示，悬浮窗仍然会显示本地首建档人。
