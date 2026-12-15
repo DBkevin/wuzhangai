@@ -1,6 +1,7 @@
 package com.tencent.mm.assistant
 
 import com.tencent.mm.assistant.net.ReadReport
+import com.tencent.mm.assistant.net.CandidateFeedback
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -71,6 +72,47 @@ class DualWechatProtocolTest {
         val json = JSONObject(report.toJson())
         // wechat_id 缺省时回落到 service_account_id，保证中控总能拿到工作号维度。
         assertEquals("wuzhan_kf02", json.getString("wechat_id"))
+        assertTrue(json.isNull("self_nickname"))
+    }
+
+    @Test
+    fun candidateFeedbackCarriesWechatIdAndSelfNickname() {
+        val feedback = CandidateFeedback(
+            requestId = "req-dual-1",
+            serviceAccountId = "kf_alias",
+            deviceId = "dev-test",
+            title = "测试会话",
+            label = "customer_no_1",
+            candidateIndex = 0,
+            accepted = true,
+            ts = 1_764_065_420_000L,
+            event = "create_his_dossier",
+            wechatId = "wuzhan_kf01",
+            selfNickname = "医美顾问小陈",
+        )
+        val json = JSONObject(feedback.toJson())
+        assertEquals("wuzhan_kf01", json.getString("wechat_id"))
+        assertEquals("医美顾问小陈", json.getString("self_nickname"))
+        assertEquals("create_his_dossier", json.getString("event"))
+    }
+
+    @Test
+    fun candidateFeedbackIdentityFieldsAreOptionalAndExplicitNull() {
+        val feedback = CandidateFeedback(
+            requestId = "req-dual-2",
+            serviceAccountId = "kf_alias",
+            deviceId = "dev-test",
+            title = null,
+            label = "supplement_his_phone",
+            candidateIndex = 0,
+            accepted = true,
+            ts = 1_764_065_430_000L,
+            event = "supplement_his_phone",
+        )
+        val json = JSONObject(feedback.toJson())
+        assertTrue("toJson 必须输出 wechat_id 键", json.has("wechat_id"))
+        assertTrue("toJson 必须输出 self_nickname 键", json.has("self_nickname"))
+        assertTrue(json.isNull("wechat_id"))
         assertTrue(json.isNull("self_nickname"))
     }
 }

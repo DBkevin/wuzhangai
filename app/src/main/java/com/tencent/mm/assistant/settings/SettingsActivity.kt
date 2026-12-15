@@ -11,10 +11,30 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.tencent.mm.assistant.AssistantApp
 import com.tencent.mm.assistant.R
 import com.tencent.mm.assistant.util.SettingsStore
+
+/**
+ * T5-P1-18：中控 URL 展示/保存安全工具。
+ *  * 路径段设备密钥视觉掩码，避免设置页屏幕/截图泄露 token；
+ *  * 校验生产 URL 是否使用 https://；
+ *  * 本工具及设置页保存流程绝不打印任何 URL / token 日志。
+ */
+object CenterUrlSecurity {
+    private val KF_TOKEN_REGEX = Regex("""(?i)(/kf/)([^/?#]+)""")
+
+    fun maskCenterUrl(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return ""
+        return trimmed.replace(KF_TOKEN_REGEX, "$1***")
+    }
+
+    fun isHttps(url: String): Boolean =
+        url.trim().startsWith("https://", ignoreCase = true)
+}
 
 /**
  * 设置页（PRD 模块 4）：
@@ -37,6 +57,10 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var opacityLabel: TextView
     private lateinit var opacityBar: SeekBar
 
+    /** 打开设置页时的原始中控 URL 与掩码展示值；未编辑保存时必须保留原 token。 */
+    private var initialCenterUrl: String = ""
+    private var displayedMaskedUrl: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = AssistantApp.global?.settings ?: SettingsStore(this)
@@ -47,12 +71,28 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         root.addView(label(getString(R.string.settings_center_url)))
+        initialCenterUrl = settings.centerUrl
+        val maskedCenterUrl = CenterUrlSecurity.maskCenterUrl(initialCenterUrl)
+        displayedMaskedUrl = if (maskedCenterUrl != initialCenterUrl) maskedCenterUrl else null
         urlInput = EditText(this).apply {
             hint = getString(R.string.settings_center_url_hint)
             inputType = InputType.TYPE_TEXT_VARIATION_URI
-            setText(settings.centerUrl)
+            setText(displayedMaskedUrl ?: initialCenterUrl)
         }
         root.addView(urlInput)
+        displayedMaskedUrl?.let { masked ->
+            root.addView(TextView(this).apply {
+                text = getString(R.string.settings_center_url_masked_note)
+                textSize = 11f
+                setPadding(0, dp(4), 0, 0)
+            })
+            // 若用户直接在掩码文本上改动而非重填完整地址，保存时拒绝写入损坏的 URL。
+            urlInput.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus && urlInput.text.toString() == masked) {
+                    urlInput.setSelection(0, urlInput.text.length)
+                }
+            }
+        }
 
         root.addView(label(getString(R.string.settings_service_alias)))
         aliasInput = EditText(this).apply {
@@ -113,8 +153,7 @@ class SettingsActivity : AppCompatActivity() {
         root.addView(opacityBar)
 
         root.addView(button(getString(R.string.settings_btn_save)) {
-            persistInputs()
-            finish()
+            if (persistInputs()) finish()
         })
 
         root.addView(button(getString(R.string.settings_btn_accessibility)) {
@@ -141,14 +180,31 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    private fun persistInputs() {
-        settings.centerUrl = urlInput.text.toString()
+    private fun persistInputs(): Boolean {
+        val entered = urlInput.text.toString().trim()
+        val masked = displayedMaskedUrl
+        val resolvedUrl = when {
+            masked != null && entered == masked -> initialCenterUrl
+            entered.contains("***") -> {
+                Toast.makeText(this, getString(R.string.settings_center_url_masked_error), Toast.LENGTH_LONG).show()
+                return false
+            }
+            else -> entered
+        }
+        // 注意：此处保存 URL 不打印任何日志（含路径段设备密钥，遵守零日志泄露）。
+        settings.centerUrl = resolvedUrl
         settings.serviceAlias = aliasInput.text.toString()
         settings.maxMessages = nInput.text.toString().toIntOrNull() ?: SettingsStore.DEFAULT_MAX_MESSAGES
         settings.ocrFallbackEnabled = ocrSwitch.isChecked
         settings.localLogEnabled = logSwitch.isChecked
         settings.profileReadEnabled = profileSwitch.isChecked
         settings.overlayOpacityPercent = opacityBar.progress + SettingsStore.MIN_OPACITY
+        initialCenterUrl = resolvedUrl
+        displayedMaskedUrl = null
+        if (resolvedUrl.isNotBlank() && !CenterUrlSecurity.isHttps(resolvedUrl)) {
+            Toast.makeText(this, getString(R.string.settings_center_url_https_warning), Toast.LENGTH_LONG).show()
+        }
+        return true
     }
 
     private fun label(text: String): TextView =

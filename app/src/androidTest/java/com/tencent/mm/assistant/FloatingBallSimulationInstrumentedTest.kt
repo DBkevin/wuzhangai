@@ -102,9 +102,10 @@ class FloatingBallSimulationInstrumentedTest {
                 profileTags = listOf("眼整形"),
                 profileRegion = null,
                 phone = null,
+                sessionKey = "profile:wxid_sim_wp28",
             ),
         )
-        onMain { }
+        onMain { manager.setSessionForTest("profile:wxid_sim_wp28", "profile") }
         Thread.sleep(100)
 
         val view = onMain { manager.buildViewForTest(prepareResponse(), "profile") }

@@ -25,8 +25,21 @@ class CenterClient(
     private val logger: SafeLogger,
 ) {
 
-    private val io: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "kf-center-io").apply { isDaemon = true }
+    /**
+     * T5-P1-1/P1-3/P1-6：读屏/peek/open 与 action 反馈分通道调度，
+     * 避免 25s 的建档/补录 action 请求队头阻塞所有读屏请求。
+     */
+    private val ioRead: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kf-center-read").apply { isDaemon = true }
+    }
+
+    /** 主动展开面板的 open 请求独立通道，避免慢查询阻塞 2 秒一次的 peek 读屏请求。 */
+    private val ioOpen: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kf-center-open").apply { isDaemon = true }
+    }
+
+    private val ioAction: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kf-center-action").apply { isDaemon = true }
     }
 
     private val httpPeek: OkHttpClient = OkHttpClient.Builder()
@@ -37,12 +50,15 @@ class CenterClient(
         .retryOnConnectionFailure(false)
         .build()
 
-    /** 主动展开资料页查岚时 / 一键建入岚时 / 补录手机号：4G 下跨云请求需留足 12 秒。 */
+    /**
+     * 主动展开资料页查岚时 / 一键建入岚时 / 补录手机号：
+     * T5-P1-6 对齐后端 WriteTimeout，read=25s / call=30s，避免慢岚时流程被客户端提前掐断。
+     */
     private val httpAction: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .callTimeout(ACTION_TIMEOUT_SECONDS + 3L, TimeUnit.SECONDS)
+        .callTimeout(ACTION_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -64,7 +80,8 @@ class CenterClient(
         }
         val isPeek = report.mode.equals("peek", ignoreCase = true)
         val client = if (isPeek) httpPeek else httpAction
-        post(client, url, report.toJson(), maxAttempts = MAX_ATTEMPTS) { body ->
+        val executor = if (isPeek) ioRead else ioOpen
+        post(executor, client, url, report.toJson(), maxAttempts = MAX_ATTEMPTS) { body ->
             val parsed = body?.let { CenterResponse.parse(it) }
             if (parsed == null) logger.event("center_bad_response")
             onResponse(parsed)
@@ -93,7 +110,7 @@ class CenterClient(
         }
         val isMutation = feedback.event == "create_his_dossier" || feedback.event == "supplement_his_phone"
         val attempts = if (isMutation) 1 else MAX_ATTEMPTS
-        post(httpAction, url, feedback.toJson(), maxAttempts = attempts) { body ->
+        post(ioAction, httpAction, url, feedback.toJson(), maxAttempts = attempts) { body ->
             val parsed = body?.let { CenterResponse.parse(it) }
             if (parsed == null) logger.event("feedback_bad_response")
             onResponse(parsed)
@@ -106,13 +123,14 @@ class CenterClient(
      * POST + 最多 maxAttempts 次尝试。所有回调都在 IO 线程；调用方负责切主线程。
      */
     private fun post(
+        executor: ExecutorService,
         client: OkHttpClient,
         url: String,
         jsonBody: String,
         maxAttempts: Int,
         onResult: (String?) -> Unit,
     ) {
-        io.execute {
+        executor.execute {
             var attempt = 0
             var lastCode = 0
             while (attempt < maxAttempts) {
@@ -150,12 +168,23 @@ class CenterClient(
 
         return try {
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return PostResult(response.code, null)
+                val text = try {
+                    response.body?.string()
+                } catch (_: Exception) {
+                    null
                 }
-                val text = response.body?.string()
-                if (text.isNullOrBlank()) PostResult(response.code, null)
-                else PostResult(response.code, text)
+                val trimmed = text?.trim()
+                if (!response.isSuccessful) {
+                    // T5-P1-3：非 2xx 响应若 body 可解析为 CenterResponse，保留其错误 hint 供展示；
+                    // 不可解析时仍按失败重试。
+                    return if (!trimmed.isNullOrEmpty() && CenterResponse.parse(trimmed) != null) {
+                        PostResult(response.code, trimmed)
+                    } else {
+                        PostResult(response.code, null)
+                    }
+                }
+                if (trimmed.isNullOrEmpty()) PostResult(response.code, null)
+                else PostResult(response.code, trimmed)
             }
         } catch (_: IOException) {
             PostResult(0, null)
@@ -167,7 +196,17 @@ class CenterClient(
 
     fun shutdown() {
         try {
-            io.shutdownNow()
+            ioRead.shutdownNow()
+        } catch (_: Exception) {
+            // ignore
+        }
+        try {
+            ioOpen.shutdownNow()
+        } catch (_: Exception) {
+            // ignore
+        }
+        try {
+            ioAction.shutdownNow()
         } catch (_: Exception) {
             // ignore
         }
@@ -176,7 +215,10 @@ class CenterClient(
     companion object {
         const val TIMEOUT_SECONDS = 4L
         const val PEEK_TIMEOUT_SECONDS = 4L
-        const val ACTION_TIMEOUT_SECONDS = 12L
+        /** action 请求 read/write 超时（T5-P1-6：与后端慢岚时路径对齐为 25s）。 */
+        const val ACTION_TIMEOUT_SECONDS = 25L
+        /** action 请求总调用超时（T5-P1-6：30s）。 */
+        const val ACTION_CALL_TIMEOUT_SECONDS = 30L
 
         /** 首次 + 重试 1 次 = 2 次尝试。 */
         const val MAX_ATTEMPTS = 2

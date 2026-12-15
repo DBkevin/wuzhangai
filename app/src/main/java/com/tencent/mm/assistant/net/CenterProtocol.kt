@@ -456,6 +456,10 @@ data class CandidateFeedback(
     /** WP-27：引流运营（岚时 serviceList UUID）与姓名。 */
     val belongServiceId: String? = null,
     val belongServiceName: String? = null,
+    /** T5-P0-2：当前活跃工作号微信 ID（双开防串号；向后兼容可选字段）。 */
+    val wechatId: String? = null,
+    /** T5-P0-2：当前账号本人昵称（双开防串号；向后兼容可选字段）。 */
+    val selfNickname: String? = null,
 ) {
     fun toJson(): String {
         val root = JSONObject()
@@ -480,6 +484,8 @@ data class CandidateFeedback(
         root.put("phone", phone ?: JSONObject.NULL)
         root.put("belong_service_id", belongServiceId ?: JSONObject.NULL)
         root.put("belong_service_name", belongServiceName ?: JSONObject.NULL)
+        root.put("wechat_id", wechatId ?: JSONObject.NULL)
+        root.put("self_nickname", selfNickname ?: JSONObject.NULL)
         return root.toString()
     }
 }

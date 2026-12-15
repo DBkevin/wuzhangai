@@ -69,6 +69,21 @@ class ProfileLinkerTest {
     }
 
     @Test
+    fun `leaving wechat resets link even within five minute window`() {
+        val linker = ProfileLinker()
+        linker.onChatSeen("顾客A会话", t0)
+        assertEquals("顾客A会话", linker.sourceTitleFor(t0 + 1_000))
+
+        // 离开微信（离屏）必须 reset，5 分钟时间窗内也不得沿用旧标题绑定资料页。
+        linker.reset()
+        assertNull(linker.sourceTitleFor(t0 + 2_000))
+
+        // 重新进入微信并打开顾客B会话，只能绑定到新的会话标题。
+        linker.onChatSeen("顾客B会话", t0 + 3_000)
+        assertEquals("顾客B会话", linker.sourceTitleFor(t0 + 4_000))
+    }
+
+    @Test
     fun `clock going backwards does not link`() {
         val linker = ProfileLinker()
         linker.onChatSeen("会话A", t0)

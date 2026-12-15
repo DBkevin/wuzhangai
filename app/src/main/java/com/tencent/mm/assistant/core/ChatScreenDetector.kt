@@ -61,6 +61,14 @@ object ChatScreenDetector {
 
     private val GROUP_TITLE_REGEX = Regex(""".*[\(\[（【]\s*\d+\s*[\)\]）】]\s*$""")
 
+    /** 顶部区域必须过滤的输入状态/系统提示文本（不能当成顾客标题）。 */
+    private val TYPING_OR_NOTICE_REGEX = Regex(""".*(对方)?正在输入(\.{0,3}|…)?$""")
+
+    /** 群聊系统提示特征（加入/移出群聊、群公告、群主变更等）。 */
+    private val GROUP_SYSTEM_NOTICE_REGEX = Regex(
+        """.*(加入了群聊|移出了群聊|邀请.*加入了群聊|群公告|修改群名为|群主已转让|成为新群主).*""",
+    )
+
     /** 这些文本出现在顶部区域时，说明不是普通单聊界面。 */
     private val NON_SINGLE_CHAT_TITLE_EXACTS = setOf(
         "微信", "通讯录", "发现", "我", "朋友圈", "聊天信息", "搜索",
@@ -81,7 +89,6 @@ object ChatScreenDetector {
     ): ExtractResult {
         if (screen.width() <= 0 || screen.height() <= 0) return ExtractResult.NotSingleChat("bad_screen")
 
-        val title = findTitleText(root, screen)
         val container = findMessageContainer(root, screen)
         if (container == null) {
             // 没有消息列表容器：聊天列表页 / 详情页 / 朋友圈等，一律跳过。
@@ -94,16 +101,31 @@ object ChatScreenDetector {
             return ExtractResult.NotSingleChat("no_input_bar")
         }
 
+        val title = findTitleText(root, screen, container)
+
         // 头像昵称：微信聊天页标题栏文本不在无障碍树里，但每条消息左侧头像的
         // contentDescription 形如「XXX头像」，可据此还原会话对象。
         // 左侧出现多个不同昵称 => 群聊，一律跳过。
-        val avatar = readContactNameFromAvatars(root, screen)
-        if (avatar.isGroup) {
+        val avatarNames = collectAvatarNames(root, screen)
+        if (avatarNames.leftNames.size > 1) {
             return ExtractResult.NotSingleChat("group_multi_avatar")
         }
+        // T5-P1-5：保守拦截单头像/群结构特征（群系统提示、发送者昵称标签等）。
+        if (hasGroupChatEvidence(container, avatarNames)) {
+            return ExtractResult.NotSingleChat("group_structure")
+        }
 
-        // 标题优先级：标题栏文本 > 左侧头像昵称（微信聊天页标题栏文本常不暴露在树里）
-        val resolvedTitle = title ?: avatar.name
+        // 群聊/公众号标题特征优先按顶部标题判定（即使头像侧只有一位可见成员）。
+        title?.let { rawTitle ->
+            isNonSingleChatCategory(rawTitle)?.let { category ->
+                return ExtractResult.NotSingleChat(
+                    "non_single_title:" + category + ":len=" + rawTitle.length,
+                )
+            }
+        }
+
+        // T5-P1-5：单聊左侧唯一头像昵称优先于顶部区域的泛化文本/消息气泡。
+        val resolvedTitle = avatarNames.leftNames.firstOrNull() ?: title
 
         // 标题缺失：属"单聊界面成立但读取失败"，按 PRD 要求 title=null + partial。
         if (resolvedTitle == null) {
@@ -148,6 +170,27 @@ object ChatScreenDetector {
     /** 从头像 contentDescription 还原出的会话对象信息。 */
     data class AvatarContact(val name: String?, val isGroup: Boolean)
 
+    private data class AvatarNames(
+        val leftNames: Set<String>,
+        val rightNames: Set<String>,
+    )
+
+    private fun collectAvatarNames(root: NodeTree, screen: Rect): AvatarNames {
+        val half = screen.left + screen.width() / 2
+        val leftNames = LinkedHashSet<String>()
+        val rightNames = LinkedHashSet<String>()
+        root.forEachNode(maxDepth = DEFAULT_MAX_DEPTH, maxNodes = DEFAULT_MAX_NODES) { node, _ ->
+            val cd = node.contentDescription?.toString()?.trim().orEmpty()
+            if (cd.length <= AVATAR_SUFFIX.length || !cd.endsWith(AVATAR_SUFFIX)) return@forEachNode
+            val b = node.bounds
+            if (b.width() <= 0 || b.height() <= 0) return@forEachNode
+            val name = cd.removeSuffix(AVATAR_SUFFIX).trim()
+            if (name.isEmpty()) return@forEachNode
+            if (b.centerX() >= half) rightNames.add(name) else leftNames.add(name)
+        }
+        return AvatarNames(leftNames, rightNames)
+    }
+
     /**
      * 从消息头像的 contentDescription 还原会话对象。
      *
@@ -161,22 +204,42 @@ object ChatScreenDetector {
      *   * 没有左侧头像 -> 无法判断，返回 name=null（后续走 title=null 分支）
      */
     fun readContactNameFromAvatars(root: NodeTree, screen: Rect): AvatarContact {
-        val half = screen.left + screen.width() / 2
-        val leftNames = LinkedHashSet<String>()
-        root.forEachNode(maxDepth = DEFAULT_MAX_DEPTH, maxNodes = DEFAULT_MAX_NODES) { node, _ ->
-            val cd = node.contentDescription?.toString()?.trim().orEmpty()
-            if (cd.length <= AVATAR_SUFFIX.length || !cd.endsWith(AVATAR_SUFFIX)) return@forEachNode
-            val b = node.bounds
-            if (b.width() <= 0 || b.height() <= 0) return@forEachNode
-            if (b.centerX() >= half) return@forEachNode
-            val name = cd.removeSuffix(AVATAR_SUFFIX).trim()
-            if (name.isNotEmpty()) leftNames.add(name)
-        }
+        val leftNames = collectAvatarNames(root, screen).leftNames
         return when {
             leftNames.size == 1 -> AvatarContact(leftNames.first(), false)
             leftNames.size > 1 -> AvatarContact(null, true)
             else -> AvatarContact(null, false)
         }
+    }
+
+    /**
+     * 群聊结构保守证据：
+     *  * 消息区出现群聊系统提示（加入/移出群聊、群公告、群主变更等）；
+     *  * 单头像群聊场景：消息区出现与左侧头像昵称一致的独立发送者昵称标签。
+     * 任一证据成立即判群聊并跳过采集。
+     */
+    private fun hasGroupChatEvidence(container: NodeTree, names: AvatarNames): Boolean {
+        var groupNotice = false
+        container.forEachNode(maxDepth = DEFAULT_MAX_DEPTH, maxNodes = DEFAULT_MAX_NODES) { node, _ ->
+            if (groupNotice) return@forEachNode
+            val raw = node.text?.toString()?.trim().orEmpty()
+            if (raw.isNotEmpty() && GROUP_SYSTEM_NOTICE_REGEX.matches(raw)) groupNotice = true
+        }
+        if (groupNotice) return true
+
+        if (names.leftNames.size == 1) {
+            val leftName = names.leftNames.first()
+            if (leftName.isNotBlank()) {
+                var senderLabelSeen = false
+                container.forEachNode(maxDepth = DEFAULT_MAX_DEPTH, maxNodes = DEFAULT_MAX_NODES) { node, _ ->
+                    if (senderLabelSeen) return@forEachNode
+                    val raw = node.text?.toString()?.trim().orEmpty()
+                    if (raw == leftName && node.isVisibleToUser) senderLabelSeen = true
+                }
+                if (senderLabelSeen) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -226,30 +289,57 @@ object ChatScreenDetector {
      * 因此"候选数量 > 1 即放弃"这条既保守又有效。
      */
     fun findTitleText(root: NodeTree, screen: Rect): String? {
+        return findTitleText(root, screen, null)
+    }
+
+    internal fun findTitleText(root: NodeTree, screen: Rect, messageContainer: NodeTree?): String? {
         val top = screen.top + (screen.height() * TITLE_REGION_TOP_RATIO).toInt()
         val bottom = screen.top + (screen.height() * TITLE_REGION_BOTTOM_RATIO).toInt()
         val minCenterX = screen.left + (screen.width() * TITLE_CENTER_MIN_RATIO).toInt()
         val maxCenterX = screen.left + (screen.width() * TITLE_CENTER_MAX_RATIO).toInt()
+        val containerTop: Int?
+        val containerBottom: Int?
+        if (messageContainer != null) {
+            val cb = messageContainer.bounds
+            containerTop = cb.top
+            containerBottom = cb.bottom
+        } else {
+            containerTop = null
+            containerBottom = null
+        }
+        // 仅当消息容器起点位于标题区之下时才用容器范围排除顶部文本；
+        // 避免把整页包装容器误判为消息容器后吞掉真实标题。
+        val excludeByContainer = containerTop != null && containerBottom != null && containerTop > top
 
         val candidates = ArrayList<String>(4)
         root.forEachNode { node, _ ->
             val raw = node.text?.toString()?.trim().orEmpty()
             if (raw.isEmpty()) return@forEachNode
             if (raw.length > MAX_TITLE_LENGTH) return@forEachNode
+            if (raw.contains('\n') || raw.contains('\r')) return@forEachNode
             if (!node.isVisibleToUser) return@forEachNode
 
             val b = node.bounds
             if (b.height() <= 0 || b.width() <= 0) return@forEachNode
             val centerY = b.centerY()
             if (centerY < top || centerY > bottom) return@forEachNode
+            // 消息容器内的文本（消息气泡/时间条）绝不当作标题。
+            if (excludeByContainer && containerTop != null && containerBottom != null &&
+                centerY >= containerTop && centerY <= containerBottom
+            ) {
+                return@forEachNode
+            }
 
             val centerX = b.centerX()
             if (centerX < minCenterX || centerX > maxCenterX) return@forEachNode
 
-            // 纯时间/电量等状态栏噪声
+            // 纯时间/电量等状态栏噪声、时间戳、系统提示、占位符、输入状态文案全部过滤。
             if (StatusBarFilter.isStatusBarNoise(raw)) return@forEachNode
-            // 过滤掉本身就是整段正文的节点
-            if (raw.length > MAX_TITLE_LENGTH) return@forEachNode
+            if (MessageTextFilter.isTimestamp(raw)) return@forEachNode
+            if (MessageTextFilter.isPlaceholder(raw)) return@forEachNode
+            if (MessageTextFilter.isSystemHint(raw)) return@forEachNode
+            if (MessageTextFilter.isUiNoise(raw)) return@forEachNode
+            if (TYPING_OR_NOTICE_REGEX.matches(raw)) return@forEachNode
 
             if (!candidates.contains(raw)) candidates.add(raw)
         }

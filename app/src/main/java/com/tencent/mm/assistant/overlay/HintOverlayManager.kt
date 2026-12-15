@@ -85,6 +85,8 @@ data class ProfileContext(
     val profileRegion: String?,
     /** WP-28：资料页电话/备注里读到的手机号（仅内存，建档时回传）。 */
     val phone: String? = null,
+    /** T5-P0-1：该上下文所属会话键；仅当与当前面板 sessionKey 一致时才允许回传。 */
+    val sessionKey: String = "",
 )
 
 /**
@@ -139,6 +141,8 @@ class HintOverlayManager(
     private var currentView: View? = null
     private var currentSessionKey: String? = null
     private var autoDismissRunnable: Runnable? = null
+    /** T5-P1-2：建档成功自动收起定时器，必须在收起/移除/离屏时统一取消。 */
+    private var autoCollapseRunnable: Runnable? = null
 
     private var lastResponse: CenterResponse? = null
     private var lastTitle: String? = null
@@ -168,53 +172,116 @@ class HintOverlayManager(
     private var lastHealthy = true
     private var idleRunnable: Runnable? = null
 
+    /** T5-P1-1：当前是否处于微信前台（异步反馈回调校验用）。 */
+    private var isWechatForeground = false
+
+    /** T5-P1-1：递增请求序号，离屏/新面板/新反馈都会递增，过期回调据此丢弃。 */
+    private var requestSeq = 0L
+
+    /** T5-P0-2：当前活跃工作号微信 ID 与本人昵称（所有 Feedback 显式携带）。 */
+    private var activeWechatId: String? = null
+    private var activeSelfNickname: String? = null
+
     /** WP-28：建档成功展示期（1.5s）内禁止自动收起，避免提示一闪而没。 */
     private var autoCollapseUntilMs = 0L
 
     /** WP-28：当前展开面板所属页面类型（chat / profile），用于切换页面时精准收起。 */
     private var expandedPageType: String? = null
 
+    /** 主线程内立即执行；非主线程投递主线程，避免离屏清理与异步 UI 更新竞态。 */
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post { action() }
+        }
+    }
+
     fun setOnBallClick(action: () -> Unit) {
         onBallClick = action
     }
 
+    /** T5-P1-1：由读屏服务同步当前是否处于微信前台。 */
+    fun setWechatForeground(foreground: Boolean) {
+        runOnMain { isWechatForeground = foreground }
+    }
+
+    /** T5-P0-2：保存当前活跃工作号微信 ID 与本人昵称。 */
+    fun updateAccountIdentity(wechatId: String?, selfNickname: String?) {
+        val id = wechatId?.takeIf { it.isNotBlank() }
+        val nick = selfNickname?.takeIf { it.isNotBlank() }
+        runOnMain {
+            activeWechatId = id
+            activeSelfNickname = nick
+        }
+    }
+
     /** 记录最近一次资料页上下文（由 WeChatReadService 在人工打开资料页时调用）。 */
     fun rememberProfileContext(context: ProfileContext) {
-        mainHandler.post { profileContext = context }
+        runOnMain { profileContext = context }
+    }
+
+    /**
+     * T5-P0-1：清空全部会话级内存状态（离开微信/销毁时由 hideAll 调用）。
+     * 防止陈旧 profileContext / 角标 / 响应正文/标题/会话键跨顾客残留。
+     */
+    fun clearSessionState() {
+        runOnMain { clearSessionStateInternal() }
+    }
+
+    private fun clearSessionStateInternal() {
+        cancelAutoCollapse()
+        cancelAutoDismiss()
+        profileContext = null
+        lastBadge = FloatingBallBadge.NONE
+        lastResponse = null
+        lastTitle = null
+        currentSessionKey = null
+        expandedPageType = null
+        autoCollapseUntilMs = 0L
+        activeWechatId = null
+        activeSelfNickname = null
     }
 
     /** 展示/刷新常驻悬浮球（仅在微信前台调用）。 */
     fun showBall(healthy: Boolean) {
-        mainHandler.post {
+        runOnMain {
             lastHealthy = healthy
-            if (panelVisible) return@post
-            if (!ensureBall()) return@post
-            ballView?.setHealthy(healthy)
-            ballView?.setBadge(lastBadge)
-            scheduleIdle()
+            if (!panelVisible && ensureBall()) {
+                ballView?.setHealthy(healthy)
+                ballView?.setBadge(lastBadge)
+                scheduleIdle()
+            }
         }
     }
 
     /** 更新角标（peek 响应）并保持健康。 */
     fun updateBadge(badge: String?, healthy: Boolean = true) {
-        mainHandler.post {
+        runOnMain {
             lastBadge = FloatingBallBadge.normalize(badge)
             lastHealthy = healthy
-            if (panelVisible) return@post
-            if (!ensureBall()) return@post
-            ballView?.setHealthy(healthy)
-            ballView?.setBadge(lastBadge)
-            scheduleIdle()
+            if (!panelVisible && ensureBall()) {
+                ballView?.setHealthy(healthy)
+                ballView?.setBadge(lastBadge)
+                scheduleIdle()
+            }
         }
     }
 
     /** 离开微信前台：立即移除悬浮球与面板（零隐私残留）。 */
     fun hideAll() {
-        mainHandler.post {
+        // 离屏立即失效所有在途异步响应，再清理窗口与全部会话内存。
+        requestSeq++
+        isWechatForeground = false
+        val cleanup = Runnable {
+            cancelAutoCollapse()
+            cancelAutoDismiss()
             removePanelInternal()
             removeBallInternal()
             panelVisible = false
+            clearSessionState()
         }
+        runOnMain { cleanup.run() }
     }
 
     fun isPanelVisible(): Boolean = panelVisible
@@ -222,12 +289,22 @@ class HintOverlayManager(
     /** Instrumentation 断言用：当前角标枚举值。 */
     internal fun currentBadgeForTest(): String = lastBadge
 
+    /** Instrumentation 测试专用：直接绑定当前面板会话键（不依赖悬浮窗权限）。 */
+    internal fun setSessionForTest(sessionKey: String, pageType: String = "chat") {
+        runOnMain {
+            currentSessionKey = sessionKey
+            expandedPageType = pageType
+        }
+    }
+
     /**
      * WP-28：离开受支持页面（退回微信聊天列表/通讯录/发现/我/群聊）时调用。
      * 立即清空角标并收起面板，避免上一位顾客的面板与「撞/档」残留。
      */
     fun onLeaveSupportedPage(healthy: Boolean) {
-        mainHandler.post {
+        val task = Runnable {
+            requestSeq++
+            profileContext = null
             lastBadge = FloatingBallBadge.NONE
             lastHealthy = healthy
             if (PanelLifecycle.shouldCollapseOnLeave(panelVisible, SystemClock.uptimeMillis(), autoCollapseUntilMs)) {
@@ -239,6 +316,7 @@ class HintOverlayManager(
                 scheduleIdle()
             }
         }
+        runOnMain { task.run() }
     }
 
     /**
@@ -246,7 +324,13 @@ class HintOverlayManager(
      * （建档成功 1.5s 展示期内不打断）。
      */
     fun collapseIfContextChanged(newPageType: String, newSessionKey: String) {
-        mainHandler.post {
+        runOnMain {
+            val contextChanged = expandedPageType != newPageType ||
+                (currentSessionKey != null && currentSessionKey != newSessionKey)
+            if (newPageType != "profile") {
+                // 离开资料页进入单聊：清空资料页上下文，避免陈旧身份跨页驻留。
+                profileContext = null
+            }
             val shouldCollapse = PanelLifecycle.shouldCollapseOnContextChange(
                 panelVisible = panelVisible,
                 nowMs = SystemClock.uptimeMillis(),
@@ -256,7 +340,10 @@ class HintOverlayManager(
                 newPageType = newPageType,
                 newSessionKey = newSessionKey,
             )
-            if (shouldCollapse) collapseInternal()
+            if (shouldCollapse) {
+                if (contextChanged) requestSeq++
+                collapseInternal()
+            }
         }
     }
 
@@ -264,7 +351,10 @@ class HintOverlayManager(
 
     /** 兼容旧调用：peek 只更新角标；其余动作展开面板。 */
     fun show(response: CenterResponse, sessionKey: String, title: String?, pageType: String = "chat") {
-        if (response.action == CenterAction.NONE) return
+        if (response.action == CenterAction.NONE) {
+            if (!response.hint.isNullOrBlank()) expandPanel(response, sessionKey, title, pageType)
+            return
+        }
         if (response.action == CenterAction.PEEK) {
             updateBadge(response.badge)
             return
@@ -274,47 +364,39 @@ class HintOverlayManager(
 
     /** 员工点击悬浮球后展开场景化二级面板。 */
     fun expandPanel(response: CenterResponse, sessionKey: String, title: String?, pageType: String = "chat") {
-        mainHandler.post { expandInternal(response, sessionKey, title, pageType) }
+        runOnMain {
+            expandInternal(response, sessionKey, title, pageType)
+            Unit
+        }
     }
 
     /** 收起面板，回到小悬浮球。 */
     fun collapsePanel() {
-        mainHandler.post { collapseInternal() }
+        runOnMain { collapseInternal() }
     }
 
-    private fun expandInternal(response: CenterResponse, sessionKey: String, title: String?, pageType: String) {
+    private fun expandInternal(response: CenterResponse, sessionKey: String, title: String?, pageType: String): Boolean {
         val wm = windowManager ?: appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         if (wm == null) {
             logger.event("overlay_no_wm")
-            return
+            return false
         }
         windowManager = wm
 
         if (!hasOverlayPermission()) {
             logger.event("overlay_no_permission")
-            return
-        }
-
-        removePanelInternal()
-        removeBallInternal()
-
-        // 岚时建档成功后中控下发 ` #<档案号>`：自动写入系统剪贴板（粘贴仍由人工完成）。
-        // 注意保留前导空格（` #` 是备注分隔符），仅去掉尾部空白。
-        response.autoCopyText?.takeIf { it.isNotBlank() }?.let { text ->
-            copyToClipboard(
-                text,
-                appContext.getString(R.string.overlay_copied_remark_code_fmt, text.trim()),
-            )
+            return false
         }
 
         val metrics = appContext.resources.displayMetrics
         val heightRatio = if (response.action == CenterAction.PREPARE_HIS_CREATE) PREPARE_HEIGHT_RATIO else HEIGHT_RATIO
         val panelHeight = (metrics.heightPixels * heightRatio).toInt()
 
+        // T5-P1-3：先构建视图；NONE 且无 hint 返回 null，保留现有面板/悬浮球不被破坏。
         val view = buildView(response, panelHeight, pageType)
             ?: run {
                 logger.event("overlay_build_failed")
-                return
+                return false
             }
 
         val params = WindowManager.LayoutParams(
@@ -334,7 +416,22 @@ class HintOverlayManager(
             wm.addView(view, params)
         } catch (_: Throwable) {
             logger.event("overlay_add_failed")
-            return
+            return false
+        }
+
+        // 新视图挂载成功后再移除旧面板/悬浮球，失败时不破坏已有悬浮球。
+        cancelAutoCollapse()
+        cancelAutoDismiss()
+        removePanelInternal()
+        removeBallInternal()
+
+        // 岚时建档成功后中控下发 ` #<档案号>`：自动写入系统剪贴板（粘贴仍由人工完成）。
+        // 注意保留前导空格（` #` 是备注分隔符），仅去掉尾部空白。
+        response.autoCopyText?.takeIf { it.isNotBlank() }?.let { text ->
+            copyToClipboard(
+                text,
+                appContext.getString(R.string.overlay_copied_remark_code_fmt, text.trim()),
+            )
         }
 
         currentView = view
@@ -343,28 +440,34 @@ class HintOverlayManager(
         lastTitle = title
         panelVisible = true
         expandedPageType = pageType
+        requestSeq++
         logger.event("overlay_shown")
 
         // 建档成功自动收起面板回到小悬浮球（角标变「档」），保留 1.5s 供员工确认。
         if (!response.autoCopyText.isNullOrBlank()) {
             lastBadge = FloatingBallBadge.ARCHIVED
             autoCollapseUntilMs = SystemClock.uptimeMillis() + AUTO_COLLAPSE_MS
-            mainHandler.postDelayed({ collapseInternal() }, AUTO_COLLAPSE_MS)
-            return
+            scheduleAutoCollapse()
+            return true
         }
 
         if (response.action == CenterAction.NO_MATCH) {
-            val r = Runnable { collapseInternal() }
-            autoDismissRunnable = r
-            mainHandler.postDelayed(r, AUTO_DISMISS_MS)
+            scheduleAutoDismiss()
         }
+        return true
     }
 
-    private fun collapseInternal() {
+    private fun collapseInternal(showBall: Boolean = true) {
+        cancelAutoCollapse()
+        cancelAutoDismiss()
         removePanelInternal()
         panelVisible = false
         expandedPageType = null
         autoCollapseUntilMs = 0L
+        if (!showBall) {
+            removeBallInternal()
+            return
+        }
         if (!ensureBall()) return
         ballView?.setHealthy(lastHealthy)
         ballView?.setBadge(lastBadge)
@@ -482,20 +585,44 @@ class HintOverlayManager(
     }
 
     private fun removePanelInternal() {
-        autoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
-        autoDismissRunnable = null
-        val view = currentView ?: return
-        currentView = null
+        cancelAutoDismiss()
+        cancelAutoCollapse()
         currentSessionKey = null
         lastResponse = null
         lastTitle = null
         panelVisible = false
+        val view = currentView ?: return
+        currentView = null
         try {
             windowManager?.removeView(view)
         } catch (_: Throwable) {
             // 视图已被移除或窗口失效：忽略
         }
         logger.event("overlay_dismissed")
+    }
+
+    private fun scheduleAutoCollapse() {
+        cancelAutoCollapse()
+        val task = Runnable { collapseInternal(showBall = true) }
+        autoCollapseRunnable = task
+        mainHandler.postDelayed(task, AUTO_COLLAPSE_MS)
+    }
+
+    private fun scheduleAutoDismiss() {
+        cancelAutoDismiss()
+        val task = Runnable { collapseInternal(showBall = true) }
+        autoDismissRunnable = task
+        mainHandler.postDelayed(task, AUTO_DISMISS_MS)
+    }
+
+    private fun cancelAutoCollapse() {
+        autoCollapseRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoCollapseRunnable = null
+    }
+
+    private fun cancelAutoDismiss() {
+        autoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoDismissRunnable = null
     }
 
     // ---------------------------------------------------------------- 视图构建
@@ -585,13 +712,22 @@ class HintOverlayManager(
             }
 
             CenterAction.NO_MATCH -> {
-                list.addView(rowView(appContext.getString(R.string.overlay_no_match_body)))
+                // T5-P1-3：业务失败优先展示中控返回的具体 hint，为空才回退默认文案。
+                if (!response.hint.isNullOrBlank()) {
+                    appendHintRows(list, response)
+                } else {
+                    list.addView(rowView(appContext.getString(R.string.overlay_no_match_body)))
+                }
             }
 
             // peek 只更新角标，永不构建面板。
             CenterAction.PEEK -> return null
 
-            CenterAction.NONE -> return null
+            CenterAction.NONE -> {
+                // T5-P1-3：NONE 带 hint 时展示提示；无 hint 返回 null 保留现有面板/悬浮球。
+                if (response.hint.isNullOrBlank()) return null
+                appendHintRows(list, response)
+            }
         }
 
         // 条目多时可上下滚动。实测真实手指点击在 ScrollView 内正常
@@ -793,8 +929,12 @@ class HintOverlayManager(
         triggerBtn: Button? = null,
         originalLabel: String = "",
     ) {
-        val sessionKey = currentSessionKey ?: ""
+        val sessionKeySnapshot = currentSessionKey
         val titleSnapshot = lastTitle
+        // T5-P0-1：仅使用与当前面板 sessionKey 完全一致的资料页上下文，绝不回传陈旧上下文。
+        val context = profileContext?.takeIf {
+            sessionKeySnapshot != null && it.sessionKey == sessionKeySnapshot
+        }
         val feedback = CandidateFeedback(
             requestId = response.requestId,
             serviceAccountId = settings.serviceAccountId,
@@ -805,26 +945,42 @@ class HintOverlayManager(
             accepted = true,
             ts = System.currentTimeMillis(),
             event = "supplement_his_phone",
-            contactWechatId = profileContext?.contactWechatId,
-            profileNickname = profileContext?.profileNickname,
-            profileTags = profileContext?.profileTags ?: emptyList(),
-            profileRegion = profileContext?.profileRegion,
+            contactWechatId = context?.contactWechatId,
+            profileNickname = context?.profileNickname,
+            profileTags = context?.profileTags ?: emptyList(),
+            profileRegion = context?.profileRegion,
             phone = phone,
+            wechatId = activeWechatId ?: settings.cachedWechatId.ifBlank { null },
+            selfNickname = activeSelfNickname,
         )
         feedbackInterceptor?.let {
             it(feedback)
             return
         }
+        val seq = ++requestSeq
         centerClient.feedbackWithResponse(feedback) { resp ->
             mainHandler.post {
+                if (!isWechatForeground || seq != requestSeq ||
+                    sessionKeySnapshot == null || sessionKeySnapshot != currentSessionKey
+                ) {
+                    logger.event("supplement_response_stale")
+                    return@post
+                }
                 if (resp == null) {
                     triggerBtn?.isEnabled = true
                     if (originalLabel.isNotEmpty()) triggerBtn?.text = originalLabel
                     Toast.makeText(appContext, "网络请求超时或失败，请重试", Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                lastBadge = FloatingBallBadge.ARCHIVED
-                expandInternal(resp, sessionKey, titleSnapshot, "chat")
+                // T5-P1-3：仅 SHOW_HINT 才标记「档」角标，失败响应绝不伪造已建档状态。
+                if (resp.action == CenterAction.SHOW_HINT) {
+                    lastBadge = FloatingBallBadge.ARCHIVED
+                }
+                val shown = expandInternal(resp, sessionKeySnapshot, titleSnapshot, "chat")
+                if (!shown) {
+                    triggerBtn?.isEnabled = true
+                    if (originalLabel.isNotEmpty()) triggerBtn?.text = originalLabel
+                }
             }
         }
     }
@@ -846,7 +1002,7 @@ class HintOverlayManager(
         CenterAction.NO_MATCH -> appContext.getString(R.string.overlay_title_no_match)
         CenterAction.PREPARE_HIS_CREATE -> appContext.getString(R.string.overlay_title_prepare_his)
         CenterAction.PEEK -> ""
-        CenterAction.NONE -> ""
+        CenterAction.NONE -> if (response.hint.isNullOrBlank()) "" else appContext.getString(R.string.overlay_title_hint)
     }
 
     /**
@@ -936,14 +1092,12 @@ class HintOverlayManager(
         actions.addView(
             smallButton(appContext.getString(R.string.overlay_btn_confirm)) {
                 sendFeedback(response, index, candidate, accepted = true)
-                dismiss()
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
         actions.addView(
             smallButton(appContext.getString(R.string.overlay_btn_reject)) {
                 sendFeedback(response, index, candidate, accepted = false)
-                dismiss()
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -1130,9 +1284,12 @@ class HintOverlayManager(
         triggerBtn: Button? = null,
         originalLabel: String = "",
     ) {
-        val context = profileContext
+        val sessionKeySnapshot = currentSessionKey
+        val pageTypeSnapshot = expandedPageType ?: "profile"
+        val context = profileContext?.takeIf {
+            sessionKeySnapshot != null && it.sessionKey == sessionKeySnapshot
+        }
         val draft = response.hisDraft
-        val sessionKey = currentSessionKey ?: ""
         val titleSnapshot = lastTitle
         // 记忆上次所选渠道/运营（只存名称，不存任何聊天内容）。
         settings.lastChannelRaw = LastChoiceMemory.encodeChannel(channel.sourceOne, channel.sourceTwo)
@@ -1161,20 +1318,33 @@ class HintOverlayManager(
             phone = context?.phone ?: extractFirstPhone(context?.profileNickname, titleSnapshot) ?: draft?.phone,
             belongServiceId = effectiveOperator?.id?.takeIf { it.isNotBlank() },
             belongServiceName = effectiveOperator?.name?.takeIf { it.isNotBlank() },
+            wechatId = activeWechatId ?: settings.cachedWechatId.ifBlank { null },
+            selfNickname = activeSelfNickname,
         )
         feedbackInterceptor?.let {
             it(feedback)
             return
         }
+        val seq = ++requestSeq
         centerClient.feedbackWithResponse(feedback) { resp ->
             mainHandler.post {
+                if (!isWechatForeground || seq != requestSeq ||
+                    sessionKeySnapshot == null || sessionKeySnapshot != currentSessionKey
+                ) {
+                    logger.event("create_response_stale")
+                    return@post
+                }
                 if (resp == null) {
                     triggerBtn?.isEnabled = true
                     if (originalLabel.isNotEmpty()) triggerBtn?.text = originalLabel
                     Toast.makeText(appContext, "建档请求超时或失败，请核实网络后重试", Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                expandInternal(resp, sessionKey, titleSnapshot, "profile")
+                val shown = expandInternal(resp, sessionKeySnapshot, titleSnapshot, pageTypeSnapshot)
+                if (!shown) {
+                    triggerBtn?.isEnabled = true
+                    if (originalLabel.isNotEmpty()) triggerBtn?.text = originalLabel
+                }
             }
         }
     }
@@ -1213,17 +1383,41 @@ class HintOverlayManager(
         accepted: Boolean,
     ) {
         // 只回传用户的选择与候选标识；绝不包含微信输入框内容，也不触发任何自动发送。
+        val sessionKeySnapshot = currentSessionKey
+        val titleSnapshot = lastTitle
+        val pageTypeSnapshot = expandedPageType ?: "chat"
         val feedback = CandidateFeedback(
             requestId = response.requestId,
             serviceAccountId = settings.serviceAccountId,
             deviceId = settings.deviceId,
-            title = lastTitle,
+            title = titleSnapshot,
             label = candidate.label,
             candidateIndex = index,
             accepted = accepted,
             ts = System.currentTimeMillis(),
+            wechatId = activeWechatId ?: settings.cachedWechatId.ifBlank { null },
+            selfNickname = activeSelfNickname,
         )
-        centerClient.feedback(feedback)
+        val seq = ++requestSeq
+        centerClient.feedbackWithResponse(feedback) { resp ->
+            mainHandler.post {
+                if (!isWechatForeground || seq != requestSeq ||
+                    sessionKeySnapshot == null || sessionKeySnapshot != currentSessionKey
+                ) {
+                    logger.event("candidate_feedback_stale")
+                    return@post
+                }
+                if (resp == null) {
+                    Toast.makeText(appContext, "网络请求超时或失败，请重试", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                // T5-P1-3：候选确认/否定收到 SHOW_HINT 时刷新面板，而非直接消失。
+                val shown = expandInternal(resp, sessionKeySnapshot, titleSnapshot, pageTypeSnapshot)
+                if (!shown && resp.action == CenterAction.NONE) {
+                    collapseInternal()
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 复制
