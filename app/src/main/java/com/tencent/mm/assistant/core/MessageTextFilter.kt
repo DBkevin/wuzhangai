@@ -62,6 +62,12 @@ object MessageTextFilter {
         "更多", "聊天信息", "返回", "关闭", "搜索", "取消", "确定",
     )
 
+    /**
+     * 纯数字噪声要过滤，但微信里顾客单独发来的 11 位大陆手机号是核心线索，
+     * 必须放行，否则中控拿不到手机号就无法自动匹配/补录档案。
+     */
+    private val MAINLAND_MOBILE_RE = Regex("""^(?:\+?86)?1[3-9]\d{9}$""")
+
     fun isTimestamp(text: String): Boolean =
         TIMESTAMP_REGEXES.any { it.matches(text) }
 
@@ -87,8 +93,8 @@ object MessageTextFilter {
         if (isPlaceholder(t)) return false
         if (isSystemHint(t)) return false
         if (isUiNoise(t)) return false
-        // 纯符号/纯数字串（如红点计数、未读角标）
-        if (t.matches(Regex("""^[\d\s.,:;\-+%]+$"""))) return false
+        // 纯符号/纯数字串（如红点计数、未读角标）；11 位大陆手机号例外
+        if (t.matches(Regex("""^[\d\s.,:;\-+%]+$""")) && !MAINLAND_MOBILE_RE.matches(t)) return false
         if (t.matches(Regex("""^[^\p{L}\p{N}]+$"""))) return false
         return true
     }

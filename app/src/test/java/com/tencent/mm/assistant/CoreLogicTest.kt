@@ -109,6 +109,15 @@ class CoreLogicTest {
     }
 
     @Test
+    fun `standalone mainland mobile number is a displayable message`() {
+        // 顾客常直接发一串 11 位手机号，这是补录/匹配的关键信息，不能当纯数字噪声丢掉。
+        assertTrue(MessageTextFilter.isDisplayableMessage("17605957601"))
+        assertTrue(MessageTextFilter.isDisplayableMessage("13800138000"))
+        assertFalse(MessageTextFilter.isDisplayableMessage("12345"))
+        assertFalse(MessageTextFilter.isDisplayableMessage("1380013800"))
+    }
+
+    @Test
     fun `weekly timestamp separators are filtered`() {
         // 实测聊天页时间分隔形如 "周五 15:44" / "08:39"
         assertTrue(MessageTextFilter.isTimestamp("周五 15:44"))
