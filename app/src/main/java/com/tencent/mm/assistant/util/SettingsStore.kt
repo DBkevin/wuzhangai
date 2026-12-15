@@ -64,7 +64,7 @@ class SettingsStore(context: Context) {
 
     // ------------------------------------------------------------ 采集参数
 
-    /** 最近 N 条可见消息，默认 5。 */
+    /** 最近 N 条可见消息，默认 20。 */
     var maxMessages: Int
         get() = prefs.getInt(KEY_MAX_MESSAGES, DEFAULT_MAX_MESSAGES).coerceIn(MIN_MESSAGES, MAX_MESSAGES)
         set(value) = prefs.edit()
