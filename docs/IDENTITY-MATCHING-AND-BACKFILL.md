@@ -1,0 +1,241 @@
+# 身份匹配、缺失联系方式补录与「岚时开发人」接口复盘
+
+> 日期：2026-12-15
+> 状态：**复盘完成，待跨仓统一修复**（Android 侧已修复本轮暴露的 4 个问题；中控/岚时侧按 P0/P1 排期）
+> 关联代码：`D:\project\xiaochengxu\minishop\minishop-backend\internal\kf`、`internal\lanshi`、`D:\project\wuzhanai`
+
+---
+
+## 0. 结论摘要
+
+1. 真实会话里存在三种来源形态：**只有手机号**、**只有微信号**、**两者都有**，另有**两者都没有（泛化备注）**。
+2. 本轮 Android 侧修复了 4 个会直接影响匹配/补录的问题（详见第 5 节）：
+   - 单独发送的 11 位手机号被当纯数字噪声过滤；
+   - 默认回传条数 N=5，手机号常落在倒第 6 条之外；
+   - 聊天页上报没有带 `sender` 方向的结构化 `messages`，中控无法用顾客气泡做手机号匹配；
+   - 资料页请求没有携带刚在单聊里读到的手机号。
+3. 实测恢复了“资料页展示 `岚时档案号 / 手机号 / 开发人 / 积分`”的能力。
+4. 真正尚未闭环的是**中控/岚时侧的联系方式补录**：
+   - 手机号补录已有接口（`supplement_his_phone`），但只在聊天页 `show_hint` 中出现，资料页不出现；判断依据是本地 `hub_contacts`，未核对岚时表单缺项。
+   - **没有“补录微信号”接口**：没有 `UpdateDossierWx`，也没有 `supplement_his_wx` 事件。
+   - **没有“修改岚时开发人”接口**：`belongDevelopId` 只在创建时写入；已有档案无法更新。
+5. 另外在同一手机号命中本地旧档、而微信号指向另一个岚时档案时，当前 `findExisting()` 手机号优先，会直接返回手机号命中的档案，**不会合并两键结果，也不会报歧义**。这是串档风险，应列为 P0。
+
+---
+
+## 1. 本轮抽样：三种真实来源形态
+
+在真机上抽样查看了 3 个不同单聊（已匿名，不记录真实昵称/手机号/微信号）：
+
+| 样例 | 标题/备注含手机号 | 聊天消息含手机号 | 资料页含微信号 | 资料页含手机号 | 形态 |
+| --- | --- | --- | --- | --- | --- |
+| A | 是（标题里带手机号） | 否（当屏消息无） | 是 | 否 | 手机号在备注、微信号在资料页 |
+| B | 否（泛化备注） | 是（顾客单独发了 11 位手机号） | 是 | 否 | 两者都有，但手机号藏在聊天消息 |
+| C | 否 | 否（当屏消息无） | 是 | 否 | 只有微信号 |
+
+说明：
+- 样例 B 正是本轮修复前“手机号没自动用上”的场景：修复前该手机号被过滤，修复后 `msgs` 数从 12→13，中控按手机号命中档案；资料页也带上了 `contact_phone`。
+- 样例 A 的备注手机号由 `ExtractPhone(title)` 在聊天匹配入口处理；资料页可通过 `linked_title/title` 再提取一次。
+- 样例 C 当前只能靠微信号匹配；只有等后续顾客发手机号或资料页显示电话，才有手机号可补。
+- 不把真实样例数据写入任何文档或日志。
+
+---
+
+## 2. 当前 App 实际回传了什么
+
+来源：`WeChatReadService.kt`、`ChatScreenDetector.kt`、`CenterProtocol.kt`。
+
+| 字段 | 当前来源 | 说明 |
+| --- | --- | --- |
+| `title` | 单聊头像昵称 / 资料页顶部昵称 | 备注名，可能是泛化备注 |
+| `linked_title` | `ProfileLinker` 最近单聊标题（5 分钟窗口） | 资料页来源会话 |
+| `contact_wechat_id` | 资料页 `微信号:` 行 | 只在员工打开资料页时读取 |
+| `contact_phone` | 资料页电话栏优先；否则最近单聊顾客气泡手机号兜底 | **本轮新增兜底** |
+| `messages[]` | `ChatScreenDetector.extractMessageItems` | `{sender:"other|self", text, order}`，方向由纵向重叠头像判定 |
+| `recent_messages[]` | 同上纯文本数组 | 兼容旧中控；默认 N 从 5 改为 20 |
+| `mode` | `peek` / `open_chat` / `open_profile` | 轻量角标 / 点球展开聊天 / 点球展开资料页 |
+| `wechat_id` / `self_nickname` | 「我」页 / 本人右半屏头像 | 双开防串号作用域 |
+
+**已修复但值得记录的过滤规则**：
+- `MessageTextFilter` 原来是 `^[\d\s.,:;\-+%]+$` 一律当噪声丢弃；顾客单独发 `13800138000` 会被吞掉。现在放行 11 位大陆手机号（可带 `+86`）并保留单测。
+- `peek` 请求目前仍只把手机号塞进 `recent_messages` 的 `"手机号 xxx"`，没有发送结构化 `messages`。而中控 `handlePeek()` 的 `peekTexts()` 只认 `structuredCustomerTexts(req.Messages)`，不认 legacy `recent_messages`，所以 `号` 角标可能永远不会亮，只能靠打开后命中。列为 P2 修复项。
+
+---
+
+## 3. 中控当前匹配逻辑复盘
+
+代码：`minishop-backend/internal/kf/center_service.go`。
+
+### 3.1 聊天页 `handleChat` / `resolveChatCustomers`
+
+当前顺序（`resolveChatCustomers`，约 1040 行）：
+
+1. 标题中内嵌的 `#档案号` / 档案号数字（`ExtractEmbeddedCustomerNo`）；
+2. 标题中提取 11 位手机号 → `hub_contacts`（`mobile`/`spare_mobile`）；
+3. `contact_wechat_id` → `hub_contacts`（`wx_wxid`/`wx_alias`）；
+4. 以上任一命中即返回（**步骤 2 和 3 的结果是合并并集的**）；
+5. 若为空：查已确认会话绑定 `(wx_account_scope, linked_title)`；泛化备注不信任历史绑定；
+6. 若仍为空：非泛化备注才按 `hub_customers.name = title` 精确查；
+7. 泛化备注（`美团双眼皮`、`momo` 等）直接返回空，绝不全局按昵称盲配。
+
+`handleChat` 随后（约 807 行）：
+
+- 只有 `resolveChatCustomers` 返回 0 条且 `messages[]` 中有 `sender=other` 的手机号时，才做 `findExisting("", phone)` / 岚时 `CheckOrFindExistingDossier(ctx,"",phone)` → 返回候选，**不自动认领/合并**；
+- 只有 1 条本地档案且 `his_user_id` 为空时，才用结构化顾客手机号尝试升级/补绑；
+- 多条：`show_candidates`；
+- 0 条：`no_match` + hint；非 `open` 模式受 10 分钟静默限制；泛化备注附加禁止盲配提示。
+
+### 3.2 资料页 `handleProfile`
+
+- 同时有 `wechat_id`、`phone` 时，`findExisting(wechatID, phone)` 是**手机号优先、命中即返回**（约 1244 行）：
+  - 如果手机号命中档案 X、微信号命中档案 Y，函数直接返回 X 的手机号命中结果，**不会返回 Y，也不会报冲突**。
+- 再走 `CheckOrFindExistingDossier(wechatID, phone)`（`internal/lanshi/dossier_create.go` 约 405 行）：
+  - 手机号先查 judge + 搜索 + 字段级核验；
+  - 手机号无结果后才查微信号；
+  - 任何网络/HTTP 错误向上抛，调用方 Fail-Closed。
+- 命中 1 条：如果档案没有 `his_user_id` 且岚时开启，走 `resumeProfileWithHIS`；否则 `ensureBinding` + `renderProfileHint`。
+  - **重要缺口**：这里只有“绑定会话 + 展示”，**不会把本次读到的微信号/手机号补进 `hub_contacts`**，更没有补进岚时表单。
+- 未命中：先查岚时；岚时有 → `adoptDossier` + `ensureBinding`；岚时无 → `prepare_his_create` 建入卡片；岚时网络异常 → `no_match` 提示“查重超时或网络波动”。
+- `handleProfile` **不会给响应附加 `pending_phone`**；目前未实现待补录微信号字段。
+
+### 3.3 补录手机号 `supplement_his_phone`
+
+（`center_service.go` 约 2593 行）
+
+- 只通过 feedback 的 `event="supplement_his_phone"` 触发；
+- 先查会话绑定/微信号/customer_no 定位 `hub`；
+- 手机号来源是 `phone` 字段或内存缓存，缓存来自 `handleChat` 的 `pendingPhoneFor(hub, structuredLatest)`；
+- 写入走 `DirectHIS.UpdateDossierPhone`（`internal/lanshi/dossier_update.go` 约 366 行）：
+  - `judge/phone` 防撞单；
+  - `getCustomerDossierDetail` 拉完整表单；
+  - 原主号为空的写主号，否则写备用号；
+  - 字段原样回传，不丢其他字段。
+- **缺口**：
+  1. `pendingPhoneFor()` 只检查本地 `hub_contacts` 是否有该号，不核对**岚时表单**是否已填；本地有、岚时空的情况下不会有补录提示；
+  2. 目前只在聊天页 `show_hint` 时计算 `pending_phone`；资料页命中时即使带手机号也不会提示补录；
+  3. 没有“补录微信号”对应事件和岚时更新函数。
+
+### 3.4 中控/岚时失败处理
+
+- `handleProfile` 对岚时查重失败会回到 `no_match` + “岚时实时查重超时或网络波动…”；
+- `handleChat` 里结构化手机号分支调用 `CheckOrFindExistingDossier` 若返回错误，当前代码不单独返回错误，而是继续落入 `no_match`（容易把“查重失败”误表现为“没有记录”）。建议改为显式失败提示（P0）。
+
+---
+
+## 4. 缺少手机号/微信号/开发人：统一修复优先级
+
+### 4.1 期望的匹配优先级（建议统一为）
+
+1. 标题内嵌档案号（最确定）；
+2. 已确认会话绑定（非泛化备注）；
+3. **手机号与微信号取并集**：
+   - 两个键各自查 `hub_contacts` 和岚时档案（手机号+微信号）；
+   - 只有一个 hub 档案且两键一致 → 采用；
+   - 两键指向不同档案 / 任一侧多个 → `show_candidates` 或 `no_match` + 人工核实，**禁止静默选手机号**；
+4. 泛化备注禁止按昵称盲配；非泛化备注才允许按姓名精确查 `hub.name`；
+5. 记录已有其中一个键、本次来源有另一个键 → 优先**补联系方式**，而不是新建档案：
+   - 本地 `hub_contacts` 可即时幂等补齐（`wx_wxid/wx_alias/mobile/spare_mobile`）；
+   - 岚时表单缺项走“一键补录”显式动作，绝不在无人点击时自动写岚时；
+6. 两者都无来源 → `no_match`，引导点开资料页或等待顾客发手机号。
+
+### 4.2 按场景的修复矩阵
+
+| 场景 | 当前行为 | 缺口 | 目标优先级 |
+| --- | --- | --- | --- |
+| 只有手机号，资料页能读到微信号 | 手机号命中档案；绑定会话；资料页只展示 | 微信号没补进 `hub_contacts`，更没有补进岚时 `wxNumber` | P0 本地补齐；P1 岚时一键补录微信号 |
+| 只有微信号，聊天/资料页有手机号 | `handleProfile` 带 `contact_phone` 后手机号可能命中档案；`pending_phone` 资料页不下发 | 资料页无补录手机号入口；本地已存在手机号但岚时空不提示 | P0 资料页也下发 `pending_phone`；以岚时表单缺项为准 |
+| 两个都有，且指向同一档案 | 手机号优先 `findExisting` 可命中 | 若两键匹配不同档案会被静默忽略一者 | P0 改为并集 + 冲突候选/拦截 |
+| 两个都无，泛化备注 | 禁止盲配，`no_match` | 需要引导资料页/等待信息 | 保持 |
+| 本地 hub 有手机号，岚时表单为空 | `pendingPhoneFor` 只看本地 hub_contacts | 不提示补录，岚时永远缺手机号 | P0 判断数据源改为“本地 + 岚时表单”缺项 |
+| 岚时开发人为空 | 创建路径未写成功会静默留空；已有档无更新接口 | 已有档无法补开发人 | P1 新增 `UpdateDossierDeveloper` + 明确失败提示 |
+
+### 4.3 缺口的具体待办（P0 / P1 / P2）
+
+#### P0：中控匹配与补录判断（建议先做）
+
+1. `findExisting(wechatID, phone)` 改为**两键并集查询**，返回去重后的档案 ID 列表；调用方按数量走自动/候选/冲突分支。
+2. `handleProfile` / `handleChat` 命中唯一档案后，把本次来源提供的另一键幂等写进本地 `hub_contacts`（不覆盖已有不同值，冲突则报警）。
+3. `pendingPhoneFor` 扩展：
+   - 判断“岚时表单主/备用手机号是否已有该号”，而不只是本地 `hub_contacts`；
+   - 来源纳入顾客结构化消息、`title/linked_title` 里的手机号（备注手机号）、`contact_phone`；
+   - 在 `handleChat` 和 `handleProfile` 的 `show_hint` 都下发 `pending_phone` / `pending_mask` / `phone_slot`。
+4. `handleChat` 中岚时查重异常不要静默进入 `no_match`，返回明确失败 hint，避免员工误判“无档案”。
+5. 两键冲突（手机号→档案A、微信号→档案B）必须 `show_candidates` 或明确冲突提示，不能手机号优先直接选 A。
+
+#### P1：岚时更新接口（需同时补三块）
+
+**① 补录微信号（新接口）**
+
+- 在 `internal/lanshi/dossier_update.go` 参考 `UpdateDossierPhone` 增加 `UpdateDossierWx(ctx, hisUserID, wxNumber)`：
+  - `judge/wxNo` 防撞（已有归档微信号不允许覆盖；空值则写入 `customerDossierPro.wxNumber`）；
+  - 与 `UpdateDossierPhone` 一样先用 `fetchCustomerDossierForm` 拉完整表单，只改 `wxNumber`，其余字段原样回传 `submitDossierUpdate`，保留 `belongDevelopId` 等字段；
+  - 失败返回明确的错误结果，不写本地。
+- 新增 feedback 事件 `supplement_his_wx`，并给资料页/聊天页 `show_hint` 下发待补录微信号（脱敏）。
+
+**② 补录开发人（新接口，用户本轮特别要求记录）**
+
+- 创建路径（`center_service.go` 约 2012–2036 行）：
+  - `GetBelongsDict(ctx)` 获取 `/customerDossierPro/belongs`；
+  - `FindDeveloperIDByName(device.StaffName)` 按 `sysUserName`/`name` 匹配 `developList[].id`（UUID）；
+  - **当前 `if dict, err := ...; err == nil` 会把字典获取失败静默吞掉**，`developID=""` 仍继续调用 `CreateCustomerDossier`，导致岚时档案“开发人”为空但员工端无感知。
+  - 既有档案没有更新路径：`fetchDossierDetail` 只读 `Seats`，`UpdateDossierPhone` 只改手机号。
+- 需要新增（建议）`UpdateDossierDeveloper(ctx, hisUserID, staffName)`：
+  - 通过 `GetBelongsDict().FindDeveloperIDByName(staffName)` 得到 UUID；
+  - 拉完整表单 `fetchCustomerDossierForm` → 仅当 `customerDossierPro.belongDevelopId` 为空时写入该 UUID（已有不同开发人则返回冲突/需人工确认，不静默覆盖）；
+  - `submitDossierUpdate` 原样带回其余字段；
+  - 返回 `{hisUserID, dossierNumber, developName, developId}`；
+  - 新增 feedback 事件 `supplement_his_developer`（或统一 `supplement_his_field`），员工端仅做显式按钮点击，不自动外写。
+- 建议同时修复创建路径：字典获取失败/查不到员工 UUID 时，不要静默建档；至少明确记录日志并在响应的 hint 中提示“开发人未匹配，请人工补”，或失败重试。
+- ⚠️ 本地 `hub_customer_belongs` 的 `develop` 席位（`ensureDevelopSeat`）≠ 岚时 `customerDossierPro.belongDevelopId`。本地展示“归属开发[郭红阳]”并不能证明岚时开发人字段已填。
+
+**③ 通用字段更新建议**
+
+可将 `UpdateDossierPhone` 的表单读取/提交部分抽成通用 `PatchDossierPro(ctx, hisUserID, patch map[string]any, conflictChecks...)`，手机号/微信号/开发人分别做各自校验，避免三处重复且降低丢字段风险。每次写入必须保留 `user`、`userTags`、`customerDossierPro` 全量原字段（参考 `dossier_update.go:400-443`）。
+
+#### P2：体验和验证
+
+1. App `peekIfNeeded()` 目前 `recent_messages="手机号 xxx"`，`handlePeek` 只认结构化 `messages`，导致“号”角标不亮；可让 peek 携带一条只含顾客手机号的结构化消息，或后端 `peekTexts` 兼容 `contact_phone`。
+2. App “补录手机号”面板改名/扩展为“补录联系方式”，支持手机号、微信号、开发人三类缺失项，显示脱敏值与冲突状态。
+3. 为 `ChatScreenDetector.extractMessageItems` 补头像方向单测（仅 JVM/Instrumentation 只读，不引入任何点击）；为后端 `dossier_update_test` 补微信号/开发人失败、冲突、保留原字段用例。
+
+---
+
+## 5. 本轮 Android 侧已修（便于回溯）
+
+| 提交 | 内容 |
+| --- | --- |
+| `1bcd7e5` | `ChatMessage` 结构化消息：`messages[{sender,text,order}]`；方向按与文字气泡纵向重叠的头像判定（左=other，右=self）；`ReadReport` 序列化 `messages`；`open_chat` 携带结构化消息 |
+| `37cd948` | `MessageTextFilter` 放行 11 位大陆手机号；新增单测 |
+| `6c9fe5b` | 默认回传条数 N 5→20；`lastChatPhone` 兜底带入 `contact_phone`/`ProfileContext`；带 hint 的 `no_match` 不再 5 秒自动关闭（仅空 no_match 自动关） |
+| `65be81d` | 文档默认值同步 |
+
+实测：单聊 `msgs=12→13` 后点球命中档案，资料页展示档案号/手机号/开发人/积分；中心返回成功 `http code=200`。
+
+---
+
+## 6. 验收测试清单（后续统一修复时）
+
+| # | 场景 | 预期 |
+| --- | --- | --- |
+| 1 | 只有手机号记录 + 资料页有微信号 | 本地 hub 补 `wx_wxid/wx_alias`；显示“可补录微信号”；岚时 `wxNumber` 为空时可一键补录 |
+| 2 | 只有微信号记录 + 聊天有手机号（含单独 11 位） | 聊天/资料页都能匹配；岚时手机号为空时显示“可补录手机号”，确认后走 `UpdateDossierPhone` |
+| 3 | 两键指向同一档案 | 一次命中，不产生候选/重复绑定 |
+| 4 | 手机号→档案A，微信号→档案B | `show_candidates` 或冲突提示；禁止自动选 A |
+| 5 | 本地 `hub_contacts` 有手机号，但岚时表单手机号为空 | 仍提示补录（当前会漏） |
+| 6 | 岚时开发人为空、员工点击补录开发人 | 调用新增 `UpdateDossierDeveloper`，其他字段保留，返回成功提示 |
+| 7 | 岚时开发人已被他人填写 | 不覆盖，提示需人工确认 |
+| 8 | 字典取不到员工 UUID | 创建/补录明确失败提示，不能静默留空 |
+| 9 | 泛化备注无任何键 | 不盲配、不根据标题新建/合并 |
+
+代码位置以当前快照为准，后续修复后请同步更新行号。
+
+---
+
+## 7. 参考
+
+- 跨仓权威规范：`D:\project\xiaochengxu\docs\04-私域双通道融合(wechat-mgr与wuzhanai)及AI旁路规范.md` §2.3.1
+- App 侧文档：`docs/INTEGRATION.md`（接口字段）、`docs/UI-FIELDS.md`（资料页字段）
+- 关键源码：
+  - `minishop-backend/internal/kf/center_service.go`：`handleChat` / `handleProfile` / `resolveChatCustomers` / `findExisting` / `pendingPhoneFor` / `supplementHisPhone` / `handlePeek`
+  - `minishop-backend/internal/lanshi/dossier_create.go`：`CheckOrFindExistingDossier` / `GetBelongsDict` / `FindDeveloperIDByName`
+  - `minishop-backend/internal/lanshi/dossier_update.go`：`UpdateDossierPhone` / `fetchCustomerDossierForm` / `submitDossierUpdate`

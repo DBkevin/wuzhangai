@@ -17,6 +17,7 @@
 | [docs/UI-FIELDS.md](docs/UI-FIELDS.md) | **界面字段全清单**：聊天页/资料页每个节点有哪些字段、能读到什么、读不到什么 |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | **故障排查手册**：8 个已踩过的坑 + 快速自检 + 日志速查表 |
 | [docs/IDENTITY-LINKING.md](docs/IDENTITY-LINKING.md) | **身份关联设计**：聊天页 ↔ 资料页如何认定为同一人 |
+| [docs/IDENTITY-MATCHING-AND-BACKFILL.md](docs/IDENTITY-MATCHING-AND-BACKFILL.md) | **身份匹配与缺失字段补录复盘**：三键优先级、手机号/微信号/开发人补录缺口与跨仓统一修复清单 |
 
 > 遇到"没反应"，先看 TROUBLESHOOTING 的「三分钟快速自检」，90% 的问题在那 6 条命令里。
 
