@@ -1,5 +1,6 @@
 package com.tencent.mm.assistant
 
+import com.tencent.mm.assistant.core.ChatMessage
 import com.tencent.mm.assistant.net.ReadReport
 import com.tencent.mm.assistant.net.CandidateFeedback
 import org.json.JSONObject
@@ -114,5 +115,27 @@ class DualWechatProtocolTest {
         assertTrue("toJson 必须输出 self_nickname 键", json.has("self_nickname"))
         assertTrue(json.isNull("wechat_id"))
         assertTrue(json.isNull("self_nickname"))
+    }
+
+    @Test
+    fun reportCarriesStructuredMessagesWithSender() {
+        val report = ReadReport(
+            serviceAccountId = "kf_alias",
+            deviceId = "dev-test",
+            title = "测试会话",
+            recentMessages = listOf("17605957601", "好的"),
+            readStatus = "full",
+            ts = 1_764_065_440_000L,
+            messages = listOf(
+                ChatMessage(sender = "other", text = "17605957601", order = 0),
+                ChatMessage(sender = "self", text = "好的", order = 1),
+            ),
+        )
+        val arr = JSONObject(report.toJson()).getJSONArray("messages")
+        assertEquals(2, arr.length())
+        assertEquals("other", arr.getJSONObject(0).getString("sender"))
+        assertEquals("17605957601", arr.getJSONObject(0).getString("text"))
+        assertEquals(0, arr.getJSONObject(0).getInt("order"))
+        assertEquals("self", arr.getJSONObject(1).getString("sender"))
     }
 }

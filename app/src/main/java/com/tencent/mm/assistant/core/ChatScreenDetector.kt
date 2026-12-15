@@ -129,10 +129,11 @@ object ChatScreenDetector {
 
         // 标题缺失：属"单聊界面成立但读取失败"，按 PRD 要求 title=null + partial。
         if (resolvedTitle == null) {
-            val messages = extractMessages(container, maxMessages)
+            val messageItems = extractMessageItems(container, screen, maxMessages)
             return ExtractResult.TitleUnreadable(
-                recentMessages = messages,
+                recentMessages = messageItems.map { it.text },
                 sessionKey = SESSION_KEY_UNKNOWN,
+                messages = messageItems,
             )
         }
 
@@ -146,7 +147,8 @@ object ChatScreenDetector {
 
         val chatTitle: String = resolvedTitle
 
-        val messages = extractMessages(container, maxMessages)
+        val messageItems = extractMessageItems(container, screen, maxMessages)
+        val messages = messageItems.map { it.text }
         val messageNodesPresent = countTextCandidateNodes(container) > 0
 
         // 消息节点被混淆：树里有节点但取不到任何文本 -> 只回传标题。
@@ -161,6 +163,7 @@ object ChatScreenDetector {
             title = chatTitle,
             recentMessages = messages,
             sessionKey = sessionKeyOf(chatTitle),
+            messages = messageItems,
         )
     }
 
@@ -437,6 +440,75 @@ object ChatScreenDetector {
         // 取最近 N 条：可见顺序为旧 -> 新，因此取尾部
         return if (deduped.size <= maxMessages) deduped else deduped.subList(deduped.size - maxMessages, deduped.size).toList()
     }
+
+    /**
+     * 抽取带方向归属的消息：左侧头像 → sender=other，右侧头像 → sender=self。
+     *
+     * 方向由「与文字气泡纵向重叠的头像节点」决定，而不是文字框中心 x：
+     * 长消息的气泡会横向占满大半个屏幕，用中心 x 判断容易把右侧本人长消息误判成对方。
+     */
+    fun extractMessageItems(
+        container: NodeTree,
+        screen: Rect,
+        maxMessages: Int,
+    ): List<ChatMessage> {
+        if (maxMessages <= 0) return emptyList()
+        val half = screen.left + screen.width() / 2
+
+        // 先收集头像的纵向范围与左右位置，作为后续每条消息气泡的方向锚点。
+        val avatars = ArrayList<AvatarBand>()
+        container.forEachNode { node, _ ->
+            val cd = node.contentDescription?.toString()?.trim().orEmpty()
+            if (cd.length > AVATAR_SUFFIX.length && cd.endsWith(AVATAR_SUFFIX)) {
+                val b = node.bounds
+                if (b.width() > 0 && b.height() > 0) {
+                    avatars.add(AvatarBand(b.top, b.bottom, b.centerX() >= half))
+                }
+            }
+        }
+
+        val ordered = ArrayList<ChatMessage>(maxMessages * 3)
+        container.forEachNode { node, _ ->
+            val raw = node.text?.toString()?.trim().orEmpty()
+            if (raw.isEmpty()) return@forEachNode
+            val cls = node.className.orEmpty()
+            if (cls.isNotEmpty() && !cls.contains("TextView") && !cls.contains("EditText")) {
+                return@forEachNode
+            }
+            if (!MessageTextFilter.isDisplayableMessage(raw)) return@forEachNode
+
+            val b = node.bounds
+            var best: AvatarBand? = null
+            var bestOverlap = 0
+            for (av in avatars) {
+                val overlap = minOf(b.bottom, av.bottom) - maxOf(b.top, av.top)
+                if (overlap > bestOverlap) {
+                    bestOverlap = overlap
+                    best = av
+                }
+            }
+            val sender = when {
+                best != null && bestOverlap > 0 -> if (best.isRight) "self" else "other"
+                b.left >= half -> "self"
+                else -> "other"
+            }
+            ordered.add(ChatMessage(sender, raw, ordered.size))
+        }
+
+        // 连续重复去重（列表项复用可能产生同一文本的多个节点）
+        val deduped = ArrayList<ChatMessage>(ordered.size)
+        for (item in ordered) {
+            val last = deduped.lastOrNull()
+            if (last != null && last.sender == item.sender && last.text == item.text) continue
+            deduped.add(item)
+        }
+
+        // 取最近 N 条（可见顺序为旧 -> 新），并重新从 0 编号。
+        val recent = if (deduped.size <= maxMessages) deduped else deduped.subList(deduped.size - maxMessages, deduped.size)
+        return recent.mapIndexed { index, item -> item.copy(order = index) }
+    }
+
+    private data class AvatarBand(val top: Int, val bottom: Int, val isRight: Boolean)
 
     /**
      * 统计容器内"像是消息文本但取不到文本"的节点数量。

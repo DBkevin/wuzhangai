@@ -659,6 +659,11 @@ open class WeChatReadService : AccessibilityService() {
                 is ExtractResult.TitleUnreadable -> result.recentMessages
                 else -> lastChatMessages
             }
+            val structuredMessages = when (result) {
+                is ExtractResult.Success -> result.messages
+                is ExtractResult.TitleUnreadable -> result.messages
+                else -> emptyList()
+            }
             val readStatus = if (result is ExtractResult.Success) ReadStatus.FULL else lastChatReadStatus
             val sessionKey = when (result) {
                 is ExtractResult.Success -> result.sessionKey
@@ -686,6 +691,7 @@ open class WeChatReadService : AccessibilityService() {
                 wechatId = application.settings.cachedWechatId.ifBlank { null },
                 selfNickname = lastSelfNickname,
                 mode = "open_chat",
+                messages = structuredMessages,
             )
             sendOpenReport(report, sessionKey, title, "chat")
         } finally {

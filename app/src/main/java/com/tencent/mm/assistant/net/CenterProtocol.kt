@@ -1,5 +1,6 @@
 package com.tencent.mm.assistant.net
 
+import com.tencent.mm.assistant.core.ChatMessage
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -61,6 +62,13 @@ data class ReadReport(
      * 仅随本次请求回传，不落任何本地存储。
      */
     val contactPhone: String? = null,
+    /**
+     * 结构化消息（带 sender 方向归属）。
+     *
+     * 中控只允许用 sender=other 的顾客气泡提取手机号并做身份自动匹配，
+     * 旧 recent_messages 无方向归属，不能用于自动认领/合并。
+     */
+    val messages: List<ChatMessage> = emptyList(),
 ) {
     fun toJson(): String {
         val root = JSONObject()
@@ -70,6 +78,15 @@ data class ReadReport(
         val arr = JSONArray()
         recentMessages.forEach { arr.put(it) }
         root.put("recent_messages", arr)
+        val messageArr = JSONArray()
+        messages.forEach { message ->
+            val item = JSONObject()
+            item.put("sender", message.sender)
+            item.put("text", message.text)
+            item.put("order", message.order)
+            messageArr.put(item)
+        }
+        root.put("messages", messageArr)
         root.put("read_status", readStatus)
         root.put("ts", ts)
         root.put("page_type", pageType)

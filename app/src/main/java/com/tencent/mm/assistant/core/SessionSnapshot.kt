@@ -37,6 +37,19 @@ enum class ReadStatus(val wireValue: String) {
 }
 
 /**
+ * 一条带方向归属的可见消息（仅内存快照，不落盘）。
+ *
+ * sender：`other` = 左侧对方气泡；`self` = 右侧本人气泡。
+ * 中控只允许用 sender=other 的顾客气泡提取手机号/做身份自动匹配，
+ * 因此必须把方向一并上报，不能只发无归属的 recentMessages。
+ */
+data class ChatMessage(
+    val sender: String,
+    val text: String,
+    val order: Int,
+)
+
+/**
  * 采集结果包装：区分「不是单聊界面」「读取失败」「读取成功」三种情况。
  */
 sealed interface ExtractResult {
@@ -51,6 +64,8 @@ sealed interface ExtractResult {
     data class TitleUnreadable(
         val recentMessages: List<String>,
         val sessionKey: String,
+        /** 带 sender 归属的结构化消息，供中控的顾客气泡识别使用。 */
+        val messages: List<ChatMessage> = emptyList(),
     ) : ExtractResult
 
     /** 消息节点被混淆（节点存在但文本为空）-> 只回传标题, read_status=partial。 */
@@ -64,5 +79,7 @@ sealed interface ExtractResult {
         val title: String,
         val recentMessages: List<String>,
         val sessionKey: String,
+        /** 带 sender 归属的结构化消息，供中控的顾客气泡识别使用。 */
+        val messages: List<ChatMessage> = emptyList(),
     ) : ExtractResult
 }
