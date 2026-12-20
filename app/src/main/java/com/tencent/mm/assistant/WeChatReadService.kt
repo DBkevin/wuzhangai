@@ -516,19 +516,21 @@ open class WeChatReadService : AccessibilityService() {
         return false
     }
 
-    private fun isScreenInteractive(): Boolean = try {
-        val pm = getSystemService(POWER_SERVICE) as? PowerManager
-        if (pm != null && !pm.isInteractive) {
-            return false
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) {
+                return false
+            }
+            // 锁屏亮屏（keyguard 未解锁）同样视为不可交互，立即离屏清理。
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km != null && km.isKeyguardLocked) {
+                return false
+            }
+            true
+        } catch (_: Throwable) {
+            true
         }
-        // 锁屏亮屏（keyguard 未解锁）同样视为不可交互，立即离屏清理。
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        if (km != null && km.isKeyguardLocked) {
-            return false
-        }
-        true
-    } catch (_: Throwable) {
-        true
     }
 
     // ---------------------------------------------------------------- 事件加速通道

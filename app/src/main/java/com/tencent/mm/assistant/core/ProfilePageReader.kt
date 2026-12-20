@@ -191,11 +191,9 @@ object ProfilePageReader {
     }
 
     private fun collectPhones(text: String, out: MutableList<String>, seen: MutableSet<String>) {
-        var match = PHONE_REGEX.find(text)
-        while (match != null) {
+        for (match in PHONE_REGEX.findAll(text)) {
             val value = match.groupValues[1]
             if (seen.add(value)) out.add(value)
-            match = match.nextMatch()
         }
     }
 
