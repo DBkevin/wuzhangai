@@ -10,19 +10,24 @@ package com.tencent.mm.assistant.overlay
  */
 object HintCopyHelper {
 
-    /** 岚时/中枢档案号：`#` + 10~13 位数字（兼容历史 11 位与现行 12 位）。 */
-    private val DOSSIER_NO = Regex("""#\s*(\d{10,13})""")
+    /**
+     * 岚时/中枢档案号：`#` + 10~13 位数字（兼容历史 11 位与现行 12 位）。
+     *
+     * 前后数字边界 `(?<!\d)` / `(?!\d)` 防止 14 位及以上长数字被错误截断成前 13 位。
+     */
+    private val DOSSIER_NO = Regex("""(?<!\d)#\s*(\d{10,13})(?!\d)""")
 
     /** 话术行前缀：`💬【话术建议】` 之后才是可复制的纯话术正文。 */
     private val SCRIPT_PREFIX = Regex("""^💬【话术建议】\s*""")
 
-    /** 状态行前缀：这些行只用于提示，不提供复制按钮。 */
-    private val STATUS_PREFIXES = listOf("✅", "⚠️", "📌", "🎯", "ℹ️", "🆕", "❌", "🔔")
+    /** 状态行前缀：这些行只用于提示，不提供复制按钮（⚠ 兼容带/不带 VS16）。 */
+    private val STATUS_PREFIXES = listOf("✅", "⚠", "📌", "🎯", "ℹ", "🆕", "❌", "🔔")
 
-    /** 状态字段行前缀：归属/资产/来源等派生事实，不提供复制按钮。 */
-    private val STATUS_FIELD_PREFIXES = listOf(
-        "归属：", "资产：", "来源：", "余次：", "摘要：", "保护期",
-    )
+    /** 状态字段行名称：归属/资产/来源等派生事实，不提供复制按钮。 */
+    private val STATUS_FIELD_NAMES = listOf("归属", "资产", "来源", "余次", "摘要")
+
+    /** 可选前导 bullet：`• ` / `- `。 */
+    private val LEADING_BULLET = Regex("""^[•\-]\s*""")
 
     /** 从提示正文中提取档案号（纯数字，不含 `#`）。 */
     fun extractDossierNo(hint: String?): String? {
@@ -39,10 +44,15 @@ object HintCopyHelper {
 
     /** 该行是否应隐藏右侧复制按钮（状态行/空行）。 */
     fun isStatusLine(line: String): Boolean {
-        val text = line.trim()
+        val raw = line.trim()
+        if (raw.isEmpty()) return true
+        val text = LEADING_BULLET.replaceFirst(raw, "")
         if (text.isEmpty()) return true
         if (STATUS_PREFIXES.any { text.startsWith(it) }) return true
-        return STATUS_FIELD_PREFIXES.any { text.startsWith(it) }
+        if (text.startsWith("保护期")) return true
+        return STATUS_FIELD_NAMES.any { name ->
+            text.startsWith("$name：") || text.startsWith("$name:")
+        }
     }
 
     /**

@@ -34,6 +34,13 @@ object CenterUrlSecurity {
 
     fun isHttps(url: String): Boolean =
         url.trim().startsWith("https://", ignoreCase = true)
+
+    /** 非空中控地址仅允许 http:// 或 https:// scheme（兼容内网 HTTP 联调）。 */
+    fun isHttpOrHttps(url: String): Boolean {
+        val trimmed = url.trim()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+    }
 }
 
 /**
@@ -191,14 +198,20 @@ class SettingsActivity : AppCompatActivity() {
             }
             else -> entered
         }
+        if (resolvedUrl.isNotBlank() && !CenterUrlSecurity.isHttpOrHttps(resolvedUrl)) {
+            Toast.makeText(this, getString(R.string.settings_center_url_scheme_error), Toast.LENGTH_LONG).show()
+            return false
+        }
         // 注意：此处保存 URL 不打印任何日志（含路径段设备密钥，遵守零日志泄露）。
-        settings.centerUrl = resolvedUrl
-        settings.serviceAlias = aliasInput.text.toString()
-        settings.maxMessages = nInput.text.toString().toIntOrNull() ?: SettingsStore.DEFAULT_MAX_MESSAGES
-        settings.ocrFallbackEnabled = ocrSwitch.isChecked
-        settings.localLogEnabled = logSwitch.isChecked
-        settings.profileReadEnabled = profileSwitch.isChecked
-        settings.overlayOpacityPercent = opacityBar.progress + SettingsStore.MIN_OPACITY
+        settings.saveAll(
+            centerUrl = resolvedUrl,
+            serviceAlias = aliasInput.text.toString(),
+            maxMessages = nInput.text.toString().toIntOrNull() ?: SettingsStore.DEFAULT_MAX_MESSAGES,
+            ocrFallbackEnabled = ocrSwitch.isChecked,
+            localLogEnabled = logSwitch.isChecked,
+            profileReadEnabled = profileSwitch.isChecked,
+            overlayOpacityPercent = opacityBar.progress + SettingsStore.MIN_OPACITY,
+        )
         initialCenterUrl = resolvedUrl
         displayedMaskedUrl = null
         if (resolvedUrl.isNotBlank() && !CenterUrlSecurity.isHttps(resolvedUrl)) {

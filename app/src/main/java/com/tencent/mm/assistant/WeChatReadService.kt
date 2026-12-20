@@ -1,23 +1,29 @@
 package com.tencent.mm.assistant
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import com.tencent.mm.assistant.R
-import com.tencent.mm.assistant.core.AccessibilityNodeTree
 import com.tencent.mm.assistant.core.ChatMessage
 import com.tencent.mm.assistant.core.ChatScreenDetector
 import com.tencent.mm.assistant.core.ExtractResult
+import com.tencent.mm.assistant.core.PageSnapshot
 import com.tencent.mm.assistant.core.ProfileInfo
 import com.tencent.mm.assistant.core.ProfilePageReader
 import com.tencent.mm.assistant.core.ReadStatus
 import com.tencent.mm.assistant.core.ReportGate
-import com.tencent.mm.assistant.core.forEachNode
 import com.tencent.mm.assistant.net.ReadReport
 import com.tencent.mm.assistant.overlay.FloatingBallBadge
 import com.tencent.mm.assistant.overlay.ProfileContext
@@ -47,7 +53,10 @@ object WechatLifecycleRules {
  *   在 MIUI/HyperOS 上实测，系统对第三方无障碍服务的 TYPE_WINDOW_* 事件投递不可靠
  *   （服务已绑定、无崩溃、但回调长期不触发）。而节点树本身可读（uiautomator 可导出
  *   完整文本），因此以 2 秒定时轮询为主通道，事件到达时作为加速通道。
- *   两条通道都走同一个 ReportGate，不会重复回传。
+ *   两条通道共享最近扫描时间戳与同一 ReportGate，不会重复回传。
+ *
+ * 性能：每轮 pollOnce / openPanel 只采集一次 [PageSnapshot]，
+ * 微信号识别、资料页识别、单聊识别与消息提取全部复用同一份快照。
  */
 open class WeChatReadService : AccessibilityService() {
 
@@ -56,67 +65,83 @@ open class WeChatReadService : AccessibilityService() {
 
     private var app: AssistantApp? = null
 
-    /** 事件加速通道的 2 秒去抖任务。 */
+    /** 事件加速通道的合并任务（leading/trailing，最小扫描间隔 1 秒）。 */
     private var pendingExtract: Runnable? = null
 
-    /** 当前已上报过的会话标题，用于判断"标题是否变化"以突破 5 秒节流。 */
-    private var lastReportedTitle: String? = null
+    /** 最近一次实际全量扫描时间（周期轮询与事件加速共用）。 */
+    private var lastScanAtMs = 0L
+
+    /** 静置观察指纹与连续无变化次数（连续 3 次后轮询退避到 4 秒）。 */
+    private var lastScanFingerprint: String? = null
+    private var idleRounds = 0
 
     // ---- WP-27：轻量 peek / 主动展开面板的本地上下文（全部只在内存，离开微信即清空） ----
-    /** peek 去重签名：页型|身份|识别到的手机号。 */
+    /** peek 成功去重签名（仅在成功且非 stale 的回调后提交）。 */
     private var lastPeekSignature: String? = null
+    /** 最近一次 peek 尝试签名与时间，失败后按 3 秒最小退避允许重试。 */
+    private var lastPeekAttemptSignature: String? = null
+    private var lastPeekAttemptAtMs = 0L
+    /** peek 请求代次：新 peek 或离屏/切账号后，旧回调直接丢弃。 */
+    private var peekRequestSeq = 0L
     private var lastNetworkOk = true
     private var lastProfileInfo: ProfileInfo? = null
     private var lastProfileLinkedTitle: String? = null
+    /** 最近一次已调用 onChatSeen 的会话标题（仅首次进入或标题变化时刷新时间戳）。 */
+    private var lastLinkedChatTitle: String? = null
     private var lastChatTitle: String? = null
     private var lastChatMessages: List<String> = emptyList()
     private var lastChatReadStatus: ReadStatus = ReadStatus.PARTIAL
     private var lastChatSessionKey: String = ""
     private var lastChatWechatId: String? = null
-    /** 最近一次单聊里从顾客气泡读到的手机号（内存瞬态，供进入资料页时兜底匹配）。 */
+    /** 最近一次单聊里从顾客（other）气泡读到的手机号（内存瞬态，供资料页兜底匹配）。 */
     private var lastChatPhone: String? = null
+    /** lastChatPhone 的来源会话标题；资料页仅标题一致时允许兜底。 */
+    private var lastChatPhoneTitle: String? = null
     private val phoneRegex = Regex("""(?<!\d)(1[3-9]\d{9})(?!\d)""")
 
-    /** 上一次成功读取到的微信号，避免重复扫描「我」页。 */
-    private var wechatIdScanDone = false
     /** 最近一次读到的本人（员工）昵称，供上报携带 self_nickname（docs/04 §2.2）。 */
     private var lastSelfNickname: String? = null
-    /** 微信号重扫节流：避免每次轮询都遍历节点树。 */
-    private var lastWechatIdScanAt = 0L
+
+    /** 账号代次：切换工作微信号或观测到不同本人昵称时递增，驱动防串号清理。 */
+    private var accountEpoch: Long = 0L
 
     /** 诊断：已输出的事件日志条数（限流，避免刷爆 logcat）。 */
     private var eventLogCount = 0
 
-    /** 诊断：已输出的轮询日志条数（限流）。 */
-    private var pollLogCount = 0
-
     /** 轮询是否已启动。 */
     private var polling = false
-
-    /** 最近一次取到的微信根节点，供去抖后的提取复用。 */
-    private var lastRoot: AccessibilityNodeInfo? = null
 
     /** T5-P1-1：当前是否处于微信前台（异步响应校验用）。 */
     private var isWechatForeground = false
 
-    /** T5-P1-1：递增请求序号；离屏/页面切换/新 open 请求都会递增，过期回调据此丢弃。 */
+    /** T5-P1-1：递增请求序号；离屏/页面切换/账号切换/新 open 请求都会递增，过期回调据此丢弃。 */
     private var requestSeq = 0L
 
     /** 当前前台页面会话键（chat/profile），用于异步响应会话一致性校验。 */
     private var currentForegroundSessionKey: String? = null
 
+    /** rootInActiveWindow 连续为 null 次数：连续 2 次即 fail-closed 离屏清理。 */
+    private var consecutiveNullRoots = 0
+
+    /** 缓存的屏幕矩形：仅配置/尺寸变化或定时刷新时重新读取，避免每轮分配。 */
     private val screenRect = Rect()
+    private var screenRectValid = false
+    private var lastScreenRectRefreshAt = 0L
 
     private val pollTask = object : Runnable {
         override fun run() {
             if (!polling) return
-            android.util.Log.i("KfReadOnly", "POLL tick")
             try {
-                pollOnce()
+                val now = SystemClock.uptimeMillis()
+                if (now - lastScanAtMs >= MIN_SCAN_INTERVAL_MS) {
+                    pollOnce()
+                }
             } catch (t: Throwable) {
                 android.util.Log.i("KfReadOnly", "POLL err " + t.javaClass.simpleName)
             }
-            mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+            if (polling) {
+                mainHandler.postDelayed(this, currentPollIntervalMs())
+            }
         }
     }
 
@@ -132,6 +157,8 @@ open class WeChatReadService : AccessibilityService() {
         app?.overlay?.setOnBallClick { openPanel() }
         // 前台服务保活：避免 MIUI/HyperOS 冻结本进程导致轮询停止
         KeepAliveService.start(this)
+        screenRectValid = false
+        consecutiveNullRoots = 0
         startPolling()
         android.util.Log.i("KfReadOnly", "RAW polling started")
         // 伪装相关的 serviceInfo 改写放在子类入口类中完成（见 SelectToSpeakService）。
@@ -139,46 +166,112 @@ open class WeChatReadService : AccessibilityService() {
 
     override fun onInterrupt() {
         cancelPending()
+        onLeaveWechat()
+        val application = app ?: AssistantApp.global
+        application?.overlay?.hideAll()
+        application?.centerClient?.cancelPendingReads()
+        application?.centerClient?.clearReadCache()
+        application?.profileLinker?.reset()
+        application?.wechatIdByTitle?.clear()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        polling = false
+        mainHandler.removeCallbacks(pollTask)
+        cancelPending()
+        onLeaveWechat()
+        val application = app ?: AssistantApp.global
+        application?.overlay?.hideAll()
+        application?.centerClient?.cancelPendingReads()
+        application?.centerClient?.clearReadCache()
+        application?.profileLinker?.reset()
+        application?.wechatIdByTitle?.clear()
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         polling = false
         mainHandler.removeCallbacks(pollTask)
         cancelPending()
-        // T5-P1-2：仅调用唯一离屏清理入口 hideAll()，绝不追加会重新挂球的 dismiss()。
         onLeaveWechat()
+        val application = app ?: AssistantApp.global
+        // 释放悬浮球点击回调，避免服务销毁后仍持有本实例引用。
+        application?.overlay?.setOnBallClick(null)
+        application?.overlay?.hideAll()
+        application?.centerClient?.cancelPendingReads()
+        application?.centerClient?.clearReadCache()
+        application?.profileLinker?.reset()
+        application?.wechatIdByTitle?.clear()
         KeepAliveService.stop(this)
+        app = null
         super.onDestroy()
     }
 
     /**
-     * T5-P0-1：离开微信前台的唯一清理入口。
-     * 清空全部内存会话快照、资料页绑定、标题映射、本人昵称，并收起全部悬浮窗。
+     * T5-P0-1：离开微信前台的唯一清理入口（幂等）。
+     * 清空全部内存会话快照、资料页绑定、标题映射、本人昵称，取消在途读请求，并收起全部悬浮窗。
      */
     private fun onLeaveWechat() {
         val application = app ?: AssistantApp.global
+        // 幂等：已离屏/从未进入微信前台时不重复刷状态与 UI 操作。
+        if (!isWechatForeground) return
         isWechatForeground = false
         requestSeq++
-        currentForegroundSessionKey = null
-        lastRoot = null
+        consecutiveNullRoots = 0
+        clearSessionMemory()
+        idleRounds = 0
+        lastScanFingerprint = null
+        application?.centerClient?.cancelPendingReads()
+        application?.centerClient?.clearReadCache()
+        application?.profileLinker?.reset()
+        application?.wechatIdByTitle?.clear()
+        application?.overlay?.setWechatForeground(false)
+        application?.overlay?.hideAll()
+        application?.logger?.event("leave_wechat")
+    }
+
+    /** 清空全部会话级内存状态（账号切换 / 离屏 / 离开支持页面共用）。 */
+    private fun clearSessionMemory() {
         gate.reset()
-        lastReportedTitle = null
         lastPeekSignature = null
+        lastPeekAttemptSignature = null
+        lastPeekAttemptAtMs = 0L
+        peekRequestSeq++
         lastProfileInfo = null
         lastProfileLinkedTitle = null
+        lastLinkedChatTitle = null
         lastChatTitle = null
         lastChatMessages = emptyList()
         lastChatReadStatus = ReadStatus.PARTIAL
         lastChatSessionKey = ""
         lastChatWechatId = null
         lastChatPhone = null
+        lastChatPhoneTitle = null
         lastSelfNickname = WechatLifecycleRules.selfNicknameAfterLeavingWechat(lastSelfNickname)
-        wechatIdScanDone = false
-        lastWechatIdScanAt = 0L
-        application?.profileLinker?.reset()
-        application?.wechatIdByTitle?.clear()
-        application?.overlay?.setWechatForeground(false)
-        application?.overlay?.hideAll()
+        currentForegroundSessionKey = null
+    }
+
+    /**
+     * 双开/分身切换（微信号变化或本人昵称变化）的统一清理入口：
+     * 递增代次、取消在途读请求、清空会话/映射/绑定/去重签名，并收起悬浮窗。
+     */
+    private fun onAccountChanged(application: AssistantApp) {
+        accountEpoch++
+        requestSeq++
+        consecutiveNullRoots = 0
+        clearSessionMemory()
+        idleRounds = 0
+        lastScanFingerprint = null
+        application.centerClient.cancelPendingReads()
+        application.centerClient.clearReadCache()
+        application.wechatIdByTitle.clear()
+        application.profileLinker.reset()
+        application.overlay.hideAll()
+        if (isWechatForeground) {
+            application.overlay.setWechatForeground(true)
+            application.overlay.showBall(lastNetworkOk)
+        }
+        application.logger.event("account_changed")
     }
 
     // ---------------------------------------------------------------- 轮询主通道
@@ -189,108 +282,189 @@ open class WeChatReadService : AccessibilityService() {
         mainHandler.postDelayed(pollTask, POLL_INTERVAL_MS)
     }
 
+    private fun currentPollIntervalMs(): Long =
+        if (idleRounds >= IDLE_BACKOFF_ROUNDS) IDLE_POLL_INTERVAL_MS else POLL_INTERVAL_MS
+
+    private fun recordScanObservation(key: String) {
+        if (key != lastScanFingerprint) {
+            lastScanFingerprint = key
+            idleRounds = 0
+        } else if (idleRounds < IDLE_BACKOFF_ROUNDS) {
+            idleRounds++
+        }
+    }
+
     private fun pollOnce() {
+        lastScanAtMs = SystemClock.uptimeMillis()
         val application = app ?: run {
             android.util.Log.i("KfReadOnly", "POLL app_null")
             return
         }
         if (!isScreenInteractive()) {
             android.util.Log.i("KfReadOnly", "POLL screen_off")
+            consecutiveNullRoots = 0
             // 熄屏/锁屏不再是可操作前台：与离开微信同样清空内存快照并收起悬浮窗。
             onLeaveWechat()
+            recordScanObservation("screen_off")
             return
         }
 
         val root = safeRoot()
         if (root == null) {
-            android.util.Log.i("KfReadOnly", "POLL root_null")
+            consecutiveNullRoots++
+            if (consecutiveNullRoots >= NULL_ROOT_FAIL_CLOSED_THRESHOLD) {
+                android.util.Log.i("KfReadOnly", "POLL root_null fail_closed")
+                // 连续 2 次拿不到根节点：fail-closed，清内存并收起悬浮窗，绝不无限期残留旧快照。
+                onLeaveWechat()
+            }
+            recordScanObservation("root_null")
             return
         }
-        val pkg = root.packageName?.toString()
-        android.util.Log.i("KfReadOnly", "POLL root pkg=" + (pkg ?: "NULL"))
+        consecutiveNullRoots = 0
 
-        if (!isWechatRoot(root, pkg)) {
+        // 单遍快照：整轮只采集一次，后续微信号/资料页/单聊识别全部复用同一快照。
+        val snapshot = try {
+            PageSnapshot.fromAccessibilityRoot(root, currentScreenRect())
+        } catch (_: Throwable) {
+            null
+        }
+        if (snapshot == null) {
+            recordScanObservation("snapshot_null")
+            return
+        }
+        if (!isWechatSnapshot(snapshot)) {
             // 非微信前台：T5-P0-1 唯一清理入口，清空全部内存快照并收起面板与悬浮球。
             onLeaveWechat()
+            recordScanObservation("not_wechat")
             return
         }
 
         isWechatForeground = true
-        lastRoot = root
-        try {
-            application.overlay.setWechatForeground(true)
-            // 微信前台常驻悬浮球（含健康指示灯）。
-            application.overlay.showBall(lastNetworkOk)
+        application.overlay.setWechatForeground(true)
 
-            // 双开防串号（docs/04 §2.2）：每次经过「我」页都允许动态刷新活跃微信号。
-            maybeCaptureWechatId(root)
-            syncActiveAccount(application)
+        // 1. 双开防串号（docs/04 §2.2）：每次经过「我」页都允许动态刷新活跃微信号，无节流。
+        maybeCaptureWechatId(snapshot)
+        syncActiveAccount(application)
+        // 微信前台常驻悬浮球（含健康指示灯）。
+        application.overlay.showBall(lastNetworkOk)
 
-            // 资料页优先：人工点头像进入资料页时，读微信号并上报（不点击、不跳转）。
-            if (application.settings.profileReadEnabled) {
-                val profile = try {
-                    ProfilePageReader.find(AccessibilityNodeTree(root))
-                } catch (_: Throwable) {
-                    null
-                }
-                if (profile != null) {
-                    handleProfilePage(profile)
-                    return
-                }
+        // 2. 资料页优先：人工点头像进入资料页时，读微信号并上报（不点击、不跳转）。
+        if (application.settings.profileReadEnabled && !ChatScreenDetector.hasInputBar(snapshot)) {
+            val profile = try {
+                ProfilePageReader.find(snapshot)
+            } catch (_: Throwable) {
+                null
             }
-
-            extractAndDispatch(root)
-        } finally {
-            // T5-P2-1：每轮轮询结束立即释放对整棵无障碍节点树根的长引用。
-            lastRoot = null
+            if (profile != null) {
+                handleProfilePage(profile)
+                recordScanObservation(profileObservationKey(application, profile))
+                return
+            }
         }
+
+        // 3. 单聊识别与消息提取：直接复用同一快照，并从结果取 selfNickname（不再额外整树遍历）。
+        recordScanObservation(extractAndDispatch(application, snapshot))
     }
 
     /**
      * 处理个人资料页：只读昵称与微信号，回传中控，由中控决定展示什么提示。
      *
      * 触发方式：**人工**在微信里点头像进入资料页。本服务不点击、不跳转、不返回。
-     *
-     * 身份关联（关键）：
-     *   资料页是从某个单聊点进去的，因此它属于那个会话对象。
-     *   用「最近一次单聊标题 + 时间邻接（ProfileLinker.DEFAULT_WINDOW_MS 内）」把资料页
-     *   绑定到来源会话，回传 linked_title，中控即可建立「会话标题 → 微信号」映射。
-     *   这样不依赖昵称字符串匹配（备注名与昵称常常不同），也不会张冠李戴。
      */
     private fun handleProfilePage(profile: ProfileInfo) {
         val application = app ?: return
+        val prepared = applyProfileState(application, profile)
         val wechatId = profile.wechatId
         val nickname = profile.nickname
 
-        // 时间邻接：只有刚从单聊进入资料页时才做绑定，避免隔了很久误绑。
-        val linkedTitle = application.profileLinker.sourceTitleFor(System.currentTimeMillis())
-        if (linkedTitle != null && !wechatId.isNullOrBlank()) {
-            application.wechatIdByTitle[linkedTitle] = wechatId
+        application.logger.event(
+            "profile id_len=" + (wechatId?.length ?: -1) +
+                " nick_len=" + (nickname?.length ?: -1) +
+                " linked=" + (prepared.linkedTitle != null),
+        )
+
+        // WP-27：资料页只发轻量 peek（不自动展开大面板）。
+        peekIfNeeded(
+            pageType = ReadReport.PAGE_PROFILE,
+            title = prepared.linkedTitle ?: nickname,
+            wechatId = wechatId,
+            messages = emptyList(),
+            readStatus = if (wechatId != null) ReadStatus.FULL else ReadStatus.PARTIAL,
+            sessionKey = prepared.sessionKey,
+            profile = profile,
+            linkedTitle = prepared.linkedTitle,
+            customerMessages = emptyList(),
+            fallbackChatPhone = prepared.fallbackChatPhone,
+        )
+    }
+
+    private data class PreparedProfile(
+        val sessionKey: String,
+        val linkedTitle: String?,
+        val fallbackChatPhone: String?,
+    )
+
+    /**
+     * 更新资料页会话状态。
+     *
+     * 资料页稳定性校验：只有同一资料页（微信号/昵称稳定一致）持续停留时才复用已有来源绑定；
+     * 资料页切换时消费并校验 ProfileLinker 来源标题（必须与当前单聊标题一致），
+     * 否则清空旧绑定，绝不把上一客户资料页的会话绑到新资料页。
+     */
+    private fun applyProfileState(application: AssistantApp, profile: ProfileInfo): PreparedProfile {
+        val wechatId = profile.wechatId
+        val nickname = profile.nickname
+        val sessionKey = "profile:" + (wechatId ?: nickname ?: "unknown")
+        val now = System.currentTimeMillis()
+        val sameStableProfile = isSameStableProfile(lastProfileInfo, profile)
+        val linkedTitle: String?
+        if (sameStableProfile) {
+            // 同一资料页稳定停留：复用绑定，不重复消费 ProfileLinker / 不跨页刷新。
+            linkedTitle = lastProfileLinkedTitle
+            if (linkedTitle != null && !wechatId.isNullOrBlank()) {
+                putWechatIdByTitle(application, linkedTitle, wechatId)
+            }
+        } else {
+            lastProfileLinkedTitle = null
+            val candidate = application.profileLinker.sourceTitleFor(now)
+            val validated = candidate?.takeIf { it == lastChatTitle }
+            if (validated != null) {
+                // 稳定性校验通过：消费绑定，防止后续资料页重复认领同一会话。
+                application.profileLinker.consumeSourceTitle(now)
+                if (!wechatId.isNullOrBlank()) {
+                    putWechatIdByTitle(application, validated, wechatId)
+                }
+            } else if (candidate != null) {
+                // 来源标题与当前单聊上下文不一致：清空旧绑定，绝不跨客户串绑。
+                application.profileLinker.reset()
+            }
+            linkedTitle = validated
+            lastProfileLinkedTitle = validated
         }
 
-        val sessionKey = "profile:" + (wechatId ?: nickname ?: "unknown")
         if (currentForegroundSessionKey != sessionKey) {
             currentForegroundSessionKey = sessionKey
             requestSeq++
         }
+        application.overlay.collapseIfContextChanged("profile", sessionKey)
 
         // 资料页不是单聊页：清空旧聊天快照与本人昵称，避免切页/双开残留。
         lastChatTitle = null
         lastChatMessages = emptyList()
         lastChatReadStatus = ReadStatus.PARTIAL
         lastChatSessionKey = ""
+        lastChatWechatId = null
         lastSelfNickname = null
+        lastLinkedChatTitle = null
         lastProfileInfo = profile
         lastProfileLinkedTitle = linkedTitle
-        lastChatWechatId = wechatId
+        // lastChatPhone 仅在来源标题完全一致时兜底，否则绝不跨客户携带。
+        val fallbackChatPhone = if (linkedTitle != null && linkedTitle == lastChatPhoneTitle) {
+            lastChatPhone
+        } else {
+            null
+        }
         syncActiveAccount(application)
-        application.overlay.collapseIfContextChanged("profile", sessionKey)
-
-        application.logger.event(
-            "profile id_len=" + (wechatId?.length ?: -1) +
-                " nick_len=" + (nickname?.length ?: -1) +
-                " linked=" + (linkedTitle != null),
-        )
 
         // WP-26/27：把资料页上下文交给悬浮窗，员工点「一键建入岚时」时随 feedback 回传。
         application.overlay.rememberProfileContext(
@@ -300,57 +474,59 @@ open class WeChatReadService : AccessibilityService() {
                 linkedTitle = linkedTitle,
                 profileTags = profile.tags,
                 profileRegion = profile.region,
-                phone = profile.phones.firstOrNull() ?: lastChatPhone,
+                phone = profile.phones.firstOrNull() ?: fallbackChatPhone,
                 sessionKey = sessionKey,
             ),
         )
+        return PreparedProfile(sessionKey, linkedTitle, fallbackChatPhone)
+    }
 
-        // WP-27：资料页只发轻量 peek（不自动展开大面板）。
-        peekIfNeeded(
-            pageType = ReadReport.PAGE_PROFILE,
-            title = linkedTitle ?: nickname,
-            wechatId = wechatId,
-            messages = emptyList(),
-            readStatus = if (wechatId != null) ReadStatus.FULL else ReadStatus.PARTIAL,
-            sessionKey = "profile:" + (wechatId ?: nickname ?: "unknown"),
-            profile = profile,
-            linkedTitle = linkedTitle,
-        )
+    /** 同一资料页稳定延续判定：微信号冲突直接否定；否则至少一项稳定标识一致。 */
+    private fun isSameStableProfile(previous: ProfileInfo?, current: ProfileInfo): Boolean {
+        if (previous == null) return false
+        val prevId = previous.wechatId?.takeIf { it.isNotBlank() }
+        val curId = current.wechatId?.takeIf { it.isNotBlank() }
+        if (prevId != null && curId != null) return prevId == curId
+        val prevNick = previous.nickname?.takeIf { it.isNotBlank() }
+        val curNick = current.nickname?.takeIf { it.isNotBlank() }
+        if (prevNick != null && curNick != null) return prevNick == curNick
+        return false
     }
 
     /**
-     * 判断当前根节点是否属于微信。
+     * 判断当前快照根节点是否属于微信。
      *
      * 为什么不能只看 packageName：
      *   微信对第三方无障碍服务混淆节点树，rootInActiveWindow.packageName 实测会返回 null，
      *   直接比较包名会导致永远判定"不是微信"。
-     * 兜底判据：viewIdResourceName 的包前缀（需 FLAG_REPORT_VIEW_IDS，已启用）。
-     * 该字段形如 com.tencent.mm:id/xxxx，混淆节点树时通常仍保留。
+     * 兜底判据：直接读取已采集快照节点的 viewId 前缀（不再二次遍历 AccessibilityNodeInfo）。
      */
-    private fun isWechatRoot(root: AccessibilityNodeInfo, pkg: String?): Boolean {
+    private fun isWechatSnapshot(snapshot: PageSnapshot): Boolean {
+        val pkg = snapshot.rootPackageName
         if (pkg == ChatScreenDetector.WECHAT_PACKAGE) return true
-        if (pkg != null && pkg.isNotEmpty()) {
+        if (!pkg.isNullOrEmpty()) {
             // 明确是别的应用，直接否定，避免误读其他 App 内容。
             return false
         }
-        // packageName 为 null（被混淆）：用节点 ID 前缀佐证。
-        var hit = false
-        try {
-            AccessibilityNodeTree(root).forEachNode(maxDepth = VIEW_ID_PROBE_DEPTH, maxNodes = VIEW_ID_PROBE_NODES) { node, _ ->
-                val id = node.viewIdResourceName
-                if (!hit && id != null && id.startsWith(ChatScreenDetector.WECHAT_PACKAGE + ":")) {
-                    hit = true
-                }
-            }
-        } catch (_: Throwable) {
-            return false
+        // packageName 为 null（被混淆）：用快照节点 ID 前缀佐证。
+        for (node in snapshot.nodes) {
+            val id = node.viewId
+            if (id != null && id.startsWith(WECHAT_VIEW_ID_PREFIX)) return true
         }
-        return hit
+        return false
     }
 
     private fun isScreenInteractive(): Boolean = try {
         val pm = getSystemService(POWER_SERVICE) as? PowerManager
-        pm?.isInteractive ?: true
+        if (pm != null && !pm.isInteractive) {
+            return false
+        }
+        // 锁屏亮屏（keyguard 未解锁）同样视为不可交互，立即离屏清理。
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km != null && km.isKeyguardLocked) {
+            return false
+        }
+        true
     } catch (_: Throwable) {
         true
     }
@@ -376,22 +552,46 @@ open class WeChatReadService : AccessibilityService() {
             app?.logger?.event("evt t=" + eventType + " pkg=" + eventPackage)
         }
 
-        // 事件只作为"加速器"：缩短一次提取的等待，真正的判定仍由轮询统一完成。
+        // 收到新事件：立刻退出空闲退避，恢复 2 秒轮询节拍。
+        idleRounds = 0
+        lastScanFingerprint = null
+        if (polling) {
+            mainHandler.removeCallbacks(pollTask)
+            mainHandler.postDelayed(pollTask, currentPollIntervalMs())
+        }
+
+        // 事件只作为"加速器"：leading/trailing 合并，最小全量扫描间隔 1 秒。
         scheduleExtraction()
     }
 
+    /**
+     * leading/trailing 合并调度：
+     *  * 距上次扫描 >= 1000ms 时立即 leading 扫描；
+     *  * 窗口内的连续事件合并为一个 trailing 扫描（避免持续打字饿死）；
+     *  * 与周期轮询共享 lastScanAtMs，避免叠加重复扫描。
+     */
     private fun scheduleExtraction() {
-        pendingExtract?.let { mainHandler.removeCallbacks(it) }
+        if (pendingExtract != null) return
+        val now = SystemClock.uptimeMillis()
+        val elapsed = now - lastScanAtMs
+        val delay = if (elapsed >= MIN_SCAN_INTERVAL_MS) 0L else MIN_SCAN_INTERVAL_MS - elapsed
         val task = Runnable {
             pendingExtract = null
             try {
-                pollOnce()
+                // 与周期轮询共享 lastScanAtMs：若窗口内已有全量扫描，则直接合并跳过。
+                if (SystemClock.uptimeMillis() - lastScanAtMs >= MIN_SCAN_INTERVAL_MS) {
+                    pollOnce()
+                }
             } catch (_: Throwable) {
                 // ignore
             }
         }
         pendingExtract = task
-        mainHandler.postDelayed(task, EVENT_DEBOUNCE_MS)
+        if (delay <= 0L) {
+            mainHandler.post(task)
+        } else {
+            mainHandler.postDelayed(task, delay)
+        }
     }
 
     private fun cancelPending() {
@@ -401,18 +601,51 @@ open class WeChatReadService : AccessibilityService() {
 
     // ---------------------------------------------------------------- 提取与回传
 
-    private fun extractAndDispatch(root: AccessibilityNodeInfo) {
-        val application = app ?: return
+    private data class ChatPayload(
+        val title: String?,
+        val messages: List<String>,
+        val structured: List<ChatMessage>,
+        val readStatus: ReadStatus,
+        val sessionKey: String,
+        val selfNickname: String?,
+    )
 
-        val screen = currentScreenRect()
+    private fun payloadOf(result: ExtractResult): ChatPayload? = when (result) {
+        is ExtractResult.Success -> ChatPayload(
+            title = result.title,
+            messages = result.recentMessages,
+            structured = result.messages,
+            readStatus = ReadStatus.FULL,
+            sessionKey = result.sessionKey,
+            selfNickname = result.selfNickname,
+        )
+        is ExtractResult.TitleUnreadable -> ChatPayload(
+            title = null,
+            messages = result.recentMessages,
+            structured = result.messages,
+            readStatus = ReadStatus.PARTIAL,
+            sessionKey = result.sessionKey,
+            selfNickname = result.selfNickname,
+        )
+        is ExtractResult.MessagesObfuscated -> ChatPayload(
+            title = result.title,
+            messages = emptyList(),
+            structured = emptyList(),
+            readStatus = ReadStatus.PARTIAL,
+            sessionKey = result.sessionKey,
+            selfNickname = result.selfNickname,
+        )
+        is ExtractResult.NotSingleChat -> null
+    }
+
+    private fun extractAndDispatch(application: AssistantApp, snapshot: PageSnapshot): String {
         val maxMessages = application.settings.maxMessages
-
         val result = try {
-            ChatScreenDetector.detect(AccessibilityNodeTree(root), screen, maxMessages)
+            ChatScreenDetector.detect(snapshot, maxMessages)
         } catch (_: Throwable) {
             // 任何解析异常都不得冒泡（微信版本更新可能改布局）。
             application.logger.skipped("extract_exception")
-            return
+            return "extract_exception"
         }
 
         // 诊断：只记录结果分类与长度，不记录任何聊天文本。
@@ -426,83 +659,114 @@ open class WeChatReadService : AccessibilityService() {
             },
         )
 
-        when (result) {
-            is ExtractResult.NotSingleChat -> {
-                // 群聊 / 公众号 / 服务号 / 朋友圈 / 聊天列表 / 我页：不采集，清空会话上下文与本人昵称。
-                lastProfileInfo = null
-                lastProfileLinkedTitle = null
-                lastChatTitle = null
-                lastChatMessages = emptyList()
-                lastChatReadStatus = ReadStatus.PARTIAL
-                lastChatSessionKey = ""
-                lastChatWechatId = null
-                lastChatPhone = null
-                lastPeekSignature = null
-                lastSelfNickname = null
-                if (currentForegroundSessionKey != null) {
-                    currentForegroundSessionKey = null
-                    requestSeq++
-                }
-                syncActiveAccount(application)
-                // WP-28：退回微信列表/通讯录/发现/我等页面，立即收起残留面板与角标。
-                application.overlay.onLeaveSupportedPage(lastNetworkOk)
-            }
-
-            is ExtractResult.TitleUnreadable -> {
-                captureSelfNickname(root)
-                applyChat(null, result.recentMessages, ReadStatus.PARTIAL, result.sessionKey, result.messages)
-            }
-
-            is ExtractResult.MessagesObfuscated -> {
-                captureSelfNickname(root)
-                applyChat(result.title, emptyList(), ReadStatus.PARTIAL, result.sessionKey)
-            }
-
-            is ExtractResult.Success -> {
-                captureSelfNickname(root)
-                applyChat(result.title, result.recentMessages, ReadStatus.FULL, result.sessionKey, result.messages)
-            }
+        if (result is ExtractResult.NotSingleChat) {
+            handleNotSingleChat(application)
+            return "not_single|${result.reason}"
         }
-    }
-
-    private fun applyChat(
-        title: String?,
-        messages: List<String>,
-        readStatus: ReadStatus,
-        sessionKey: String,
-        structured: List<ChatMessage> = emptyList(),
-    ) {
-        val application = app ?: return
-        if (currentForegroundSessionKey != sessionKey) {
-            currentForegroundSessionKey = sessionKey
-            requestSeq++
-        }
-        application.overlay.collapseIfContextChanged("chat", sessionKey)
-        lastProfileInfo = null
-        lastProfileLinkedTitle = null
-        lastChatTitle = title
-        lastChatMessages = messages
-        lastChatReadStatus = readStatus
-        lastChatSessionKey = sessionKey
-        val customerTexts = if (structured.isNotEmpty()) {
-            structured.filter { it.sender == "other" }.map { it.text }
-        } else {
-            messages
-        }
-        lastChatPhone = extractPhone(customerTexts).takeIf { it.isNotBlank() }
-        val knownWechatId = title?.let { application.wechatIdByTitle[it] }
-        lastChatWechatId = knownWechatId
-        if (title != null) {
-            // 记录"最近一次单聊"，供资料页做来源绑定。
-            application.profileLinker.onChatSeen(title, System.currentTimeMillis())
-        }
-        lastReportedTitle = title
-        syncActiveAccount(application)
-        peekIfNeeded(ReadReport.PAGE_CHAT, title, knownWechatId, messages, readStatus, sessionKey, null, null)
+        val payload = payloadOf(result) ?: return "unknown"
+        applyChat(application, payload)
+        return chatObservationKey(application, payload)
     }
 
     /**
-     * WP-27 轻量 peek：仅在「会话/资料页切换」或「首次识别出 11 位手机号」时各发 1 次，
+     * 离开受支持页面（群聊/公众号/聊天列表/我页等）的统一页面清理：
+     * 清空会话快照、重置 ProfileLinker、收起残留面板与角标（保留悬浮球）。
+     */
+    private fun handleNotSingleChat(application: AssistantApp) {
+        val hadSession = currentForegroundSessionKey != null
+        clearSessionMemory()
+        application.profileLinker.reset()
+        if (hadSession) requestSeq++
+        syncActiveAccount(application)
+        // WP-28：退回微信列表/通讯录/发现/我等页面，立即收起残留面板与角标。
+        application.overlay.onLeaveSupportedPage(lastNetworkOk)
+    }
+
+    private fun applyChat(application: AssistantApp, payload: ChatPayload) {
+        applySelfNickname(application, payload.selfNickname)
+        val applied = applyChatState(application, payload)
+        syncActiveAccount(application)
+        peekIfNeeded(
+            pageType = ReadReport.PAGE_CHAT,
+            title = payload.title,
+            wechatId = applied.knownWechatId,
+            messages = payload.messages,
+            readStatus = payload.readStatus,
+            sessionKey = payload.sessionKey,
+            profile = null,
+            linkedTitle = null,
+            customerMessages = applied.customerMessages,
+            fallbackChatPhone = null,
+        )
+    }
+
+    private data class AppliedChat(
+        val knownWechatId: String?,
+        val customerMessages: List<String>,
+    )
+
+    /** 用本次快照的 payload 更新单聊状态（绝不回退上一会话字段）。 */
+    private fun applyChatState(application: AssistantApp, payload: ChatPayload): AppliedChat {
+        val sessionChanged = currentForegroundSessionKey != payload.sessionKey
+        if (sessionChanged) {
+            currentForegroundSessionKey = payload.sessionKey
+            requestSeq++
+        }
+        application.overlay.collapseIfContextChanged("chat", payload.sessionKey)
+        lastProfileInfo = null
+        lastProfileLinkedTitle = null
+        lastChatTitle = payload.title
+        lastChatMessages = payload.messages
+        lastChatReadStatus = payload.readStatus
+        lastChatSessionKey = payload.sessionKey
+        // 仅扫描 sender=other 的顾客气泡，绝不把客服自己发的手机号当客户号。
+        val customerMessages = payload.structured
+            .filter { it.sender == "other" }
+            .map { it.text }
+        lastChatPhone = extractPhone(customerMessages).takeIf { it.isNotBlank() }
+        lastChatPhoneTitle = if (lastChatPhone != null) payload.title else null
+        val knownWechatId = payload.title?.let { application.wechatIdByTitle[it] }
+        lastChatWechatId = knownWechatId
+        recordChatSeenIfNeeded(application, payload.title, sessionChanged)
+        return AppliedChat(knownWechatId, customerMessages)
+    }
+
+    /**
+     * 仅在会话首次进入或标题变化时记录 ProfileLinker（避免每 2 秒刷新时间戳）。
+     */
+    private fun recordChatSeenIfNeeded(application: AssistantApp, title: String?, sessionChanged: Boolean) {
+        if (title.isNullOrBlank()) return
+        if (!sessionChanged && lastLinkedChatTitle == title) return
+        application.profileLinker.onChatSeen(title, System.currentTimeMillis())
+        lastLinkedChatTitle = title
+    }
+
+    /**
+     * 统一处理单聊页观测到的 selfNickname：
+     *  * 缺失 -> 立即置 null，绝不沿用上一账号昵称；
+     *  * 非空且与已知非空昵称不同 -> 触发 onAccountChanged() 防串号清理。
+     */
+    private fun applySelfNickname(application: AssistantApp, observed: String?) {
+        val normalized = observed?.takeIf { it.isNotBlank() }
+        if (normalized == null) {
+            lastSelfNickname = null
+            syncActiveAccount(application)
+            return
+        }
+        val previous = lastSelfNickname
+        if (previous != null && previous != normalized) {
+            onAccountChanged(application)
+            application.logger.event("self_nickname_account_switch")
+        }
+        lastSelfNickname = normalized
+        if (previous != normalized) {
+            application.logger.event("self_nickname_refreshed")
+        }
+        syncActiveAccount(application)
+    }
+
+    /**
+     * WP-27 轻量 peek：仅在「会话/资料页切换」或「内容/手机号变化」时发 1 次，
      * 只更新悬浮球角标，绝不自动展开面板遮挡聊天界面。
      */
     private fun peekIfNeeded(
@@ -514,14 +778,39 @@ open class WeChatReadService : AccessibilityService() {
         sessionKey: String,
         profile: ProfileInfo?,
         linkedTitle: String?,
+        customerMessages: List<String>,
+        fallbackChatPhone: String?,
     ) {
         val application = app ?: return
-        val phone = profile?.phones?.firstOrNull() ?: extractPhone(listOfNotNull(title, linkedTitle, profile?.nickname) + messages)
-        val signature = pageType + "|" + (wechatId ?: title ?: "") + "|" + phone
+        // 手机号提取：资料页优先电话栏；否则仅扫描顾客（other）消息，绝不扫描客服自己气泡。
+        val phone = (
+            profile?.phones?.firstOrNull()
+                ?: fallbackChatPhone
+                ?: extractPhone(customerMessages)
+            ).orEmpty()
+        val lastMsgHash = (messages.lastOrNull() ?: "").hashCode().toString(16)
+        val signature = buildString {
+            append(accountEpoch).append('|')
+            append(pageType).append('|')
+            append(wechatId ?: title ?: sessionKey).append('|')
+            append(phone).append('|')
+            append(messages.size).append('|')
+            append(lastMsgHash)
+        }
         if (signature == lastPeekSignature) return
-        lastPeekSignature = signature
-
+        val now = System.currentTimeMillis()
+        if (signature == lastPeekAttemptSignature &&
+            now >= lastPeekAttemptAtMs &&
+            now - lastPeekAttemptAtMs < PEEK_RETRY_BACKOFF_MS
+        ) {
+            return
+        }
+        lastPeekAttemptSignature = signature
+        lastPeekAttemptAtMs = now
+        val epochSnapshot = accountEpoch
         val seqSnapshot = requestSeq
+        val peekToken = ++peekRequestSeq
+
         val report = ReadReport(
             serviceAccountId = application.settings.serviceAccountId,
             deviceId = application.settings.deviceId,
@@ -529,7 +818,7 @@ open class WeChatReadService : AccessibilityService() {
             // 轻量：只为角标判定携带识别到的手机号，不回传聊天原文。
             recentMessages = if (phone.isNotEmpty()) listOf("手机号 $phone") else emptyList(),
             readStatus = readStatus.wireValue,
-            ts = System.currentTimeMillis(),
+            ts = now,
             sessionKey = sessionKey,
             pageType = pageType,
             contactWechatId = wechatId,
@@ -541,12 +830,15 @@ open class WeChatReadService : AccessibilityService() {
             profileTags = profile?.tags ?: emptyList(),
             profileRegion = profile?.region,
             // WP-28：把资料页电话/描述栏读到的手机号一并回传，供中控实时查重。
-            contactPhone = profile?.phones?.firstOrNull() ?: lastChatPhone,
+            contactPhone = phone.takeIf { it.isNotEmpty() },
             mode = "peek",
         )
         application.centerClient.report(report) { response ->
             mainHandler.post {
-                if (!isWechatForeground || seqSnapshot != requestSeq ||
+                if (peekToken != peekRequestSeq ||
+                    !isWechatForeground ||
+                    seqSnapshot != requestSeq ||
+                    epochSnapshot != accountEpoch ||
                     currentForegroundSessionKey != sessionKey
                 ) {
                     application.logger.event("peek_response_stale")
@@ -554,6 +846,11 @@ open class WeChatReadService : AccessibilityService() {
                 }
                 lastNetworkOk = response != null
                 application.overlay.showBall(lastNetworkOk)
+                // 仅在非 stale 且 response != null 的成功回调后提交去重签名；
+                // 失败不锁死，按 3 秒最小退避间隔允许重试。
+                if (response != null) {
+                    lastPeekSignature = signature
+                }
                 application.overlay.updateBadge(response?.badge, lastNetworkOk)
             }
         }
@@ -567,55 +864,37 @@ open class WeChatReadService : AccessibilityService() {
             application.overlay.collapsePanel()
             return
         }
-        val root = safeRoot() ?: return
-        val pkg = root.packageName?.toString()
-        if (!isWechatRoot(root, pkg)) return
-        lastRoot = root
-        try {
-            isWechatForeground = true
-            application.overlay.setWechatForeground(true)
+        val root = safeRoot()
+        if (root == null) {
+            onLeaveWechat()
+            return
+        }
+        // 单遍快照：openPanel 同样只采集一次，后续资料页/单聊识别全部复用。
+        val snapshot = try {
+            PageSnapshot.fromAccessibilityRoot(root, currentScreenRect())
+        } catch (_: Throwable) {
+            null
+        }
+        if (snapshot == null) return
+        if (!isWechatSnapshot(snapshot)) {
+            onLeaveWechat()
+            return
+        }
 
-            val profile = if (application.settings.profileReadEnabled) {
-                try {
-                    ProfilePageReader.find(AccessibilityNodeTree(root))
-                } catch (_: Throwable) {
-                    null
-                }
-            } else {
+        isWechatForeground = true
+        application.overlay.setWechatForeground(true)
+        maybeCaptureWechatId(snapshot)
+        syncActiveAccount(application)
+
+        if (application.settings.profileReadEnabled && !ChatScreenDetector.hasInputBar(snapshot)) {
+            val profile = try {
+                ProfilePageReader.find(snapshot)
+            } catch (_: Throwable) {
                 null
             }
-
             if (profile != null) {
-                val linkedTitle = application.profileLinker.sourceTitleFor(System.currentTimeMillis())
-                if (linkedTitle != null && !profile.wechatId.isNullOrBlank()) {
-                    application.wechatIdByTitle[linkedTitle] = profile.wechatId
-                }
-                val sessionKey = "profile:" + (profile.wechatId ?: profile.nickname ?: "unknown")
-                if (currentForegroundSessionKey != sessionKey) {
-                    currentForegroundSessionKey = sessionKey
-                    requestSeq++
-                }
-                lastChatTitle = null
-                lastChatMessages = emptyList()
-                lastChatReadStatus = ReadStatus.PARTIAL
-                lastChatSessionKey = ""
-                lastSelfNickname = null
-                lastProfileInfo = profile
-                lastProfileLinkedTitle = linkedTitle
-                lastChatWechatId = profile.wechatId
-                syncActiveAccount(application)
-                application.overlay.rememberProfileContext(
-                    ProfileContext(
-                        contactWechatId = profile.wechatId,
-                        profileNickname = profile.nickname,
-                        linkedTitle = linkedTitle,
-                        profileTags = profile.tags,
-                        profileRegion = profile.region,
-                        phone = profile.phones.firstOrNull() ?: lastChatPhone,
-                        sessionKey = sessionKey,
-                    ),
-                )
-                val title = linkedTitle ?: profile.nickname
+                val prepared = applyProfileState(application, profile)
+                val title = prepared.linkedTitle ?: profile.nickname
                 val report = ReadReport(
                     serviceAccountId = application.settings.serviceAccountId,
                     deviceId = application.settings.deviceId,
@@ -623,100 +902,72 @@ open class WeChatReadService : AccessibilityService() {
                     recentMessages = emptyList(),
                     readStatus = if (profile.wechatId != null) ReadStatus.FULL.wireValue else ReadStatus.PARTIAL.wireValue,
                     ts = System.currentTimeMillis(),
-                    sessionKey = sessionKey,
+                    sessionKey = prepared.sessionKey,
                     pageType = ReadReport.PAGE_PROFILE,
                     contactWechatId = profile.wechatId,
-                    linkedTitle = linkedTitle,
+                    linkedTitle = prepared.linkedTitle,
                     profileNickname = profile.nickname,
-                    identityKey = profile.wechatId ?: linkedTitle ?: profile.nickname,
+                    identityKey = profile.wechatId ?: prepared.linkedTitle ?: profile.nickname,
                     wechatId = application.settings.cachedWechatId.ifBlank { null },
                     selfNickname = lastSelfNickname,
                     profileTags = profile.tags,
                     profileRegion = profile.region,
-                    contactPhone = profile.phones.firstOrNull() ?: lastChatPhone,
+                    contactPhone = profile.phones.firstOrNull() ?: prepared.fallbackChatPhone,
                     mode = "open_profile",
                 )
-                sendOpenReport(report, sessionKey, title, "profile")
+                sendOpenReport(report, prepared.sessionKey, title, "profile")
                 return
             }
-
-            val result = try {
-                ChatScreenDetector.detect(
-                    AccessibilityNodeTree(root),
-                    currentScreenRect(),
-                    application.settings.maxMessages,
-                )
-            } catch (_: Throwable) {
-                null
-            }
-            // WP-28：停在微信列表/通讯录等非会话页时，绝不拿残留标题发空请求。
-            if (result == null || result is ExtractResult.NotSingleChat) {
-                if (result is ExtractResult.NotSingleChat) {
-                    lastSelfNickname = null
-                    syncActiveAccount(application)
-                }
-                Toast.makeText(application, R.string.overlay_need_chat_or_profile, Toast.LENGTH_SHORT).show()
-                application.overlay.updateBadge(FloatingBallBadge.NONE, lastNetworkOk)
-                return
-            }
-            // T5-P1-4：仅在确认进入单聊页后才读取本人气泡头像昵称。
-            captureSelfNickname(root)
-            val title = when (result) {
-                is ExtractResult.Success -> result.title
-                is ExtractResult.MessagesObfuscated -> result.title
-                else -> lastChatTitle
-            }
-            val messages = when (result) {
-                is ExtractResult.Success -> result.recentMessages
-                is ExtractResult.TitleUnreadable -> result.recentMessages
-                else -> lastChatMessages
-            }
-            val structuredMessages = when (result) {
-                is ExtractResult.Success -> result.messages
-                is ExtractResult.TitleUnreadable -> result.messages
-                else -> emptyList()
-            }
-            val readStatus = if (result is ExtractResult.Success) ReadStatus.FULL else lastChatReadStatus
-            val sessionKey = when (result) {
-                is ExtractResult.Success -> result.sessionKey
-                is ExtractResult.TitleUnreadable -> result.sessionKey
-                is ExtractResult.MessagesObfuscated -> result.sessionKey
-                else -> lastChatSessionKey
-            }
-            if (currentForegroundSessionKey != sessionKey) {
-                currentForegroundSessionKey = sessionKey
-                requestSeq++
-            }
-            syncActiveAccount(application)
-            val knownWechatId = title?.let { application.wechatIdByTitle[it] } ?: lastChatWechatId
-            val report = ReadReport(
-                serviceAccountId = application.settings.serviceAccountId,
-                deviceId = application.settings.deviceId,
-                title = title,
-                recentMessages = messages,
-                readStatus = readStatus.wireValue,
-                ts = System.currentTimeMillis(),
-                sessionKey = sessionKey,
-                pageType = ReadReport.PAGE_CHAT,
-                contactWechatId = knownWechatId,
-                identityKey = knownWechatId ?: title,
-                wechatId = application.settings.cachedWechatId.ifBlank { null },
-                selfNickname = lastSelfNickname,
-                mode = "open_chat",
-                messages = structuredMessages,
-            )
-            sendOpenReport(report, sessionKey, title, "chat")
-        } finally {
-            lastRoot = null
         }
+
+        val result = try {
+            ChatScreenDetector.detect(snapshot, application.settings.maxMessages)
+        } catch (_: Throwable) {
+            null
+        }
+        // WP-28：停在微信列表/通讯录等非会话页时，统一走离页清理，绝不拿残留标题发空请求。
+        if (result == null || result is ExtractResult.NotSingleChat) {
+            if (result is ExtractResult.NotSingleChat) {
+                handleNotSingleChat(application)
+            }
+            Toast.makeText(application, R.string.overlay_need_chat_or_profile, Toast.LENGTH_SHORT).show()
+            application.overlay.updateBadge(FloatingBallBadge.NONE, lastNetworkOk)
+            return
+        }
+        val payload = payloadOf(result) ?: return
+        // 双开防串号：以本次单聊快照的 selfNickname 为准（缺失则清空，绝不沿用上一账号）。
+        applySelfNickname(application, payload.selfNickname)
+        val applied = applyChatState(application, payload)
+        syncActiveAccount(application)
+        // 严禁回退 lastChatTitle / lastChatMessages / lastChatReadStatus / lastChatWechatId / lastChatSessionKey：
+        // 所有字段均来自本次快照的 payload。
+        val report = ReadReport(
+            serviceAccountId = application.settings.serviceAccountId,
+            deviceId = application.settings.deviceId,
+            title = payload.title,
+            recentMessages = payload.messages,
+            readStatus = payload.readStatus.wireValue,
+            ts = System.currentTimeMillis(),
+            sessionKey = payload.sessionKey,
+            pageType = ReadReport.PAGE_CHAT,
+            contactWechatId = applied.knownWechatId,
+            identityKey = applied.knownWechatId ?: payload.title,
+            wechatId = application.settings.cachedWechatId.ifBlank { null },
+            selfNickname = lastSelfNickname,
+            mode = "open_chat",
+            messages = payload.structured,
+        )
+        sendOpenReport(report, payload.sessionKey, payload.title, "chat")
     }
 
     private fun sendOpenReport(report: ReadReport, sessionKey: String, title: String?, pageType: String) {
         val application = app ?: return
         val seq = ++requestSeq
+        val epochSnapshot = accountEpoch
         application.centerClient.report(report) { response ->
             mainHandler.post {
                 if (!isWechatForeground || seq != requestSeq ||
+                    epochSnapshot != accountEpoch ||
                     currentForegroundSessionKey != sessionKey
                 ) {
                     application.logger.event("open_response_stale")
@@ -746,50 +997,23 @@ open class WeChatReadService : AccessibilityService() {
      * 只在「我」页顺路读取微信号并缓存，用于 service_account_id。
      *
      * 这是 PRD 明确允许的唯一"非当前会话"字段采集；不读取通讯录、不遍历好友列表。
-     * 一旦缓存到值就停止扫描，避免频繁遍历。
+     * 每次经过「我」页都允许立即动态更新（一机双开/分身防串号），不做时间节流；
+     * 聊天页因快照含输入栏会被快速拒绝，0 额外整树遍历。
      */
-    private fun maybeCaptureWechatId(root: AccessibilityNodeInfo) {
+    private fun maybeCaptureWechatId(snapshot: PageSnapshot) {
         val application = app ?: return
-        val now = System.currentTimeMillis()
-        if (now - lastWechatIdScanAt < WECHAT_ID_RESCAN_MS) return
-        lastWechatIdScanAt = now
         val found = try {
-            WechatIdReader.find(root)
+            WechatIdReader.find(snapshot)
         } catch (_: Throwable) {
             null
         }
         if (found.isNullOrBlank()) return
-        if (found != application.settings.cachedWechatId) {
-            application.settings.cachedWechatId = found
-            // 切换工作号后旧账号的本人昵称立即失效，等待新单聊页重新读取。
-            lastSelfNickname = null
-            syncActiveAccount(application)
-            application.logger.event("wechat_id_refreshed")
-        }
-        wechatIdScanDone = true
-    }
-
-    /**
-     * 读取本人（员工）昵称：仅取右半屏本人气泡头像的 contentDescription（`"<昵称>头像"`）。
-     * 仅在确认进入单聊页后调用，绝不清空/不点击；切到非单聊/离屏由调用方清空旧值。
-     */
-    private fun captureSelfNickname(root: AccessibilityNodeInfo) {
-        val width = try {
-            currentScreenRect().width()
-        } catch (_: Throwable) {
-            0
-        }
-        if (width <= 0) return
-        val found = try {
-            WechatIdReader.findSelfNickname(root, width)
-        } catch (_: Throwable) {
-            null
-        }
-        if (!found.isNullOrBlank() && found != lastSelfNickname) {
-            lastSelfNickname = found
-            app?.logger?.event("self_nickname_refreshed")
-        }
-        syncActiveAccount()
+        if (found == application.settings.cachedWechatId) return
+        application.settings.cachedWechatId = found
+        // 切换工作号后立即走统一账号切换清理，旧账号的会话/绑定/昵称全部失效。
+        onAccountChanged(application)
+        application.logger.event("wechat_id_refreshed")
+        syncActiveAccount(application)
     }
 
     /** 把当前活跃工作号与本人昵称同步给悬浮窗，供所有 Feedback 显式携带。 */
@@ -801,7 +1025,45 @@ open class WeChatReadService : AccessibilityService() {
         )
     }
 
-    // ---------------------------------------------------------------- 工具
+    private fun putWechatIdByTitle(application: AssistantApp, title: String, wechatId: String) {
+        val map = application.wechatIdByTitle
+        if (!map.containsKey(title) && map.size >= MAX_WECHAT_ID_BY_TITLE) {
+            map.clear()
+        }
+        map[title] = wechatId
+    }
+
+    // ---------------------------------------------------------------- 观测指纹 / 工具
+
+    private fun profileObservationKey(application: AssistantApp, profile: ProfileInfo): String = buildString {
+        append("profile|")
+        append(accountEpoch).append('|')
+        append(application.settings.cachedWechatId.hashCode()).append('|')
+        append((profile.wechatId ?: "").hashCode()).append('|')
+        append((profile.nickname ?: "").hashCode()).append('|')
+        append(profile.phones.joinToString(",").hashCode()).append('|')
+        append(profile.tags.joinToString(",").hashCode()).append('|')
+        append((profile.region ?: "").hashCode()).append('|')
+        append((lastProfileLinkedTitle ?: "").hashCode())
+    }
+
+    private fun chatObservationKey(application: AssistantApp, payload: ChatPayload): String = buildString {
+        append("chat|")
+        append(accountEpoch).append('|')
+        append(application.settings.cachedWechatId.hashCode()).append('|')
+        append(payload.sessionKey.hashCode()).append('|')
+        append((payload.title ?: "").hashCode()).append('|')
+        append(payload.readStatus.wireValue).append('|')
+        append(payload.messages.size).append('|')
+        append(payload.messages.joinToString("\u0001").hashCode()).append('|')
+        append(payload.structured.size).append('|')
+        append((payload.selfNickname ?: "").hashCode())
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        screenRectValid = false
+    }
 
     private fun safeRoot(): AccessibilityNodeInfo? = try {
         rootInActiveWindow
@@ -809,39 +1071,49 @@ open class WeChatReadService : AccessibilityService() {
         null
     }
 
+    /** 缓存屏幕矩形：仅配置变化/定时刷新时重新读取，避免每轮分配 DisplayMetrics。 */
     private fun currentScreenRect(): Rect {
-        return try {
-            val wm = getSystemService(android.content.Context.WINDOW_SERVICE) as? android.view.WindowManager
-            val metrics = android.util.DisplayMetrics()
+        val now = SystemClock.uptimeMillis()
+        if (screenRectValid && now - lastScreenRectRefreshAt < SCREEN_RECT_REFRESH_MS) {
+            return screenRect
+        }
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             wm?.defaultDisplay?.getRealMetrics(metrics)
-            screenRect.set(0, 0, metrics.widthPixels, metrics.heightPixels)
-            screenRect
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                screenRect.set(0, 0, metrics.widthPixels, metrics.heightPixels)
+            } else {
+                screenRect.set(0, 0, 1080, 1920)
+            }
         } catch (_: Throwable) {
             screenRect.set(0, 0, 1080, 1920)
-            screenRect
         }
+        screenRectValid = true
+        lastScreenRectRefreshAt = now
+        return screenRect
     }
 
     companion object {
         /** 轮询周期：2 秒，与 PRD 的去抖窗口一致。 */
         private const val POLL_INTERVAL_MS = 2_000L
-        /** 微信号重扫节流（毫秒）：双开切换账号后最多 10 秒内刷新。 */
-        private const val WECHAT_ID_RESCAN_MS = 10_000L
-
-        /** 事件加速通道的去抖延时。 */
-        private const val EVENT_DEBOUNCE_MS = 600L
-
+        /** 静置无变化连续 3 次后的退避轮询周期：4 秒。 */
+        private const val IDLE_POLL_INTERVAL_MS = 4_000L
+        private const val IDLE_BACKOFF_ROUNDS = 3
+        /** 事件加速与周期轮询共享的最小全量扫描间隔（leading/trailing 合并）。 */
+        private const val MIN_SCAN_INTERVAL_MS = 1_000L
+        /** peek 失败后的最小重试退避间隔。 */
+        private const val PEEK_RETRY_BACKOFF_MS = 3_000L
+        /** 连续 rootInActiveWindow == null 达此次数即 fail-closed 离屏清理。 */
+        private const val NULL_ROOT_FAIL_CLOSED_THRESHOLD = 2
+        /** 会话标题 -> 微信号映射上限，超出整体清理。 */
+        private const val MAX_WECHAT_ID_BY_TITLE = 64
         /** 诊断日志上限：只记录前若干条事件，避免刷爆 logcat 与环形缓冲。 */
         private const val MAX_EVENT_LOGS = 40
-
-        /** 轮询诊断日志上限。 */
-        private const val MAX_POLL_LOGS = 30
-
-        /** 用节点 ID 前缀判断归属时的探测范围（浅层即可命中）。 */
-        private const val VIEW_ID_PROBE_DEPTH = 8
-        private const val VIEW_ID_PROBE_NODES = 120
-
-
+        /** 屏幕矩形缓存定时刷新间隔（配置变化时立即失效）。 */
+        private const val SCREEN_RECT_REFRESH_MS = 30_000L
+        /** viewId 资源包前缀（用于 packageName 被混淆时判定微信归属）。 */
+        private const val WECHAT_VIEW_ID_PREFIX = ChatScreenDetector.WECHAT_PACKAGE + ":"
     }
 }

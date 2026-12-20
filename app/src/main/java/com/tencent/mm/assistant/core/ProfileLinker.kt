@@ -32,16 +32,36 @@ class ProfileLinker(
     /**
      * 资料页出现时，返回其来源会话标题。
      *
+     * @param nowMs 当前时间（毫秒）
+     * @param profileNickname 资料页昵称（可选；备注名与昵称常不同，不作为拒绝绑定的条件）
+     * @param consume 为 true 时在成功返回后消费该绑定，防止后续资料页重复认领同一会话
      * @return 时间窗内的最近会话标题；超窗或没有记录时返回 null
      */
-    fun sourceTitleFor(now: Long): String? {
+    @Suppress("UNUSED_PARAMETER")
+    fun sourceTitleFor(
+        nowMs: Long,
+        profileNickname: String? = null,
+        consume: Boolean = false,
+    ): String? {
         val title = lastTitle ?: return null
         if (title.isBlank()) return null
-        val elapsed = now - lastAt
+        val elapsed = nowMs - lastAt
         // 负数（时钟回拨）也视为无效，避免异常绑定
         if (elapsed < 0 || elapsed > windowMs) return null
+        // profileNickname 仅作调用方语义占位：备注名（lastTitle）与资料页昵称经常不同，
+        // 绑定依据是时间邻接而非昵称相等，因此这里不做匹配拒绝。
+        if (consume) {
+            lastTitle = null
+            lastAt = 0L
+        }
         return title
     }
+
+    /** 语义化便捷入口：返回来源会话标题并立即消费。 */
+    fun consumeSourceTitle(nowMs: Long): String? = sourceTitleFor(nowMs, consume = true)
+
+    /** 最近一次记录的单聊标题（用于服务校验 lastChatPhone 来源归属）；未记录或已清空返回 null。 */
+    fun lastSeenTitle(): String? = lastTitle?.takeIf { it.isNotBlank() }
 
     companion object {
         /**

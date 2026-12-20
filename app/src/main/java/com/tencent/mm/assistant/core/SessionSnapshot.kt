@@ -66,12 +66,16 @@ sealed interface ExtractResult {
         val sessionKey: String,
         /** 带 sender 归属的结构化消息，供中控的顾客气泡识别使用。 */
         val messages: List<ChatMessage> = emptyList(),
+        /** 单聊页右半屏唯一的本人气泡头像昵称（双开防串号用）。 */
+        val selfNickname: String? = null,
     ) : ExtractResult
 
     /** 消息节点被混淆（节点存在但文本为空）-> 只回传标题, read_status=partial。 */
     data class MessagesObfuscated(
         val title: String,
         val sessionKey: String,
+        /** 单聊页右半屏唯一的本人气泡头像昵称（双开防串号用）。 */
+        val selfNickname: String? = null,
     ) : ExtractResult
 
     /** 正常读取。 */
@@ -81,5 +85,7 @@ sealed interface ExtractResult {
         val sessionKey: String,
         /** 带 sender 归属的结构化消息，供中控的顾客气泡识别使用。 */
         val messages: List<ChatMessage> = emptyList(),
+        /** 单聊页右半屏唯一的本人气泡头像昵称（双开防串号用）。 */
+        val selfNickname: String? = null,
     ) : ExtractResult
 }

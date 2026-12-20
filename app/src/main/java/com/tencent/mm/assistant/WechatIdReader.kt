@@ -2,6 +2,8 @@ package com.tencent.mm.assistant
 
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
+import com.tencent.mm.assistant.core.ChatScreenDetector
+import com.tencent.mm.assistant.core.PageSnapshot
 
 /**
  * 从微信「我」页读取"当前登录账号的微信号"。
@@ -72,30 +74,42 @@ object WechatIdReader {
      * @return 微信号，或 null（不是「我」页 / 未找到）
      */
     fun find(root: AccessibilityNodeInfo): String? {
-        val nodes = ArrayList<PageNode>(64)
+        val screen = Rect()
         try {
-            walk(root) { node ->
-                val rect = Rect()
-                try {
-                    node.getBoundsInScreen(rect)
-                } catch (_: Throwable) {
-                    rect.setEmpty()
-                }
-                nodes.add(
-                    PageNode(
-                        text = node.text?.toString()?.trim().orEmpty().take(MAX_TEXT_LEN),
-                        contentDescription = node.contentDescription?.toString()?.trim().orEmpty().take(MAX_TEXT_LEN),
-                        viewIdResourceName = node.viewIdResourceName,
-                        className = node.className?.toString(),
-                        left = rect.left,
-                        top = rect.top,
-                        right = rect.right,
-                        bottom = rect.bottom,
-                    )
-                )
-            }
+            root.getBoundsInScreen(screen)
+        } catch (_: Throwable) {
+            screen.setEmpty()
+        }
+        val snapshot = try {
+            PageSnapshot.fromAccessibilityRoot(root, screen, MAX_DEPTH, MAX_NODES)
         } catch (_: Throwable) {
             return null
+        }
+        return find(snapshot)
+    }
+
+    /**
+     * 基于单遍快照读取当前登录微信号（零额外 getChild IPC）。
+     *
+     * 若快照存在聊天输入栏，说明当前是聊天页而非「我」页，直接返回 null，绝不在聊天页误触发。
+     */
+    fun find(snapshot: PageSnapshot): String? {
+        if (snapshot.nodes.isEmpty()) return null
+        if (hasChatInputBar(snapshot)) return null
+        val nodes = ArrayList<PageNode>(snapshot.nodes.size)
+        for (node in snapshot.nodes) {
+            nodes.add(
+                PageNode(
+                    text = node.text.orEmpty().take(MAX_TEXT_LEN),
+                    contentDescription = node.contentDescription.orEmpty().take(MAX_TEXT_LEN),
+                    viewIdResourceName = node.viewId,
+                    className = node.className,
+                    left = node.left,
+                    top = node.top,
+                    right = node.right,
+                    bottom = node.bottom,
+                ),
+            )
         }
         return parseProfilePage(nodes)
     }
@@ -187,39 +201,23 @@ object WechatIdReader {
         return standaloneWxids.firstOrNull()
     }
 
+    private fun hasChatInputBar(snapshot: PageSnapshot): Boolean {
+        if (ChatScreenDetector.hasInputBar(snapshot)) return true
+        for (node in snapshot.nodes) {
+            if (node.className.orEmpty().contains("EditText")) return true
+            val text = node.text
+            if (text == "按住 说话" || text == "按住说话" || text == "发送") return true
+        }
+        return false
+    }
+
     internal fun looksLikeWechatId(value: String): Boolean {
         if (value.isEmpty() || value.length > 32) return false
         if (EXCLUDED.contains(value)) return false
         return WXID_REGEX.matches(value) || CUSTOM_ID_REGEX.matches(value)
     }
 
-    @Suppress("DEPRECATION")
-    private fun walk(root: AccessibilityNodeInfo, action: (AccessibilityNodeInfo) -> Unit) {
-        var visited = 0
-        fun visit(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > MAX_DEPTH || visited >= MAX_NODES) return
-            visited++
-            action(node)
-            val count = node.childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
-            for (i in 0 until count) {
-                if (visited >= MAX_NODES) return
-                val child = node.getChild(i) ?: continue
-                try {
-                    visit(child, depth + 1)
-                } finally {
-                    try {
-                        child.recycle()
-                    } catch (_: Throwable) {
-                        // 某些 ROM 上不可回收：忽略
-                    }
-                }
-            }
-        }
-        visit(root, 0)
-    }
-
     private const val MAX_DEPTH = 25
-    private const val MAX_CHILDREN_PER_NODE = 30
 
     /**
      * 从当前单聊页面读取「本人（员工）昵称」。
@@ -230,25 +228,36 @@ object WechatIdReader {
      */
     fun findSelfNickname(root: AccessibilityNodeInfo, screenWidth: Int): String? {
         if (screenWidth <= 0) return null
-        val half = screenWidth / 2
-        val rightNames = LinkedHashSet<String>()
+        val rootBounds = Rect()
         try {
-            walk(root) { node ->
-                val desc = node.contentDescription?.toString()?.trim().orEmpty()
-                if (!desc.endsWith(AVATAR_SUFFIX) || desc.length <= AVATAR_SUFFIX.length) return@walk
-                val bounds = Rect()
-                try {
-                    node.getBoundsInScreen(bounds)
-                } catch (_: Throwable) {
-                    return@walk
-                }
-                if (bounds.width() <= 0 || bounds.height() <= 0) return@walk
-                if (bounds.centerX() < half) return@walk
-                val name = desc.removeSuffix(AVATAR_SUFFIX).trim()
-                if (name.isNotEmpty()) rightNames.add(name)
-            }
+            root.getBoundsInScreen(rootBounds)
+        } catch (_: Throwable) {
+            rootBounds.setEmpty()
+        }
+        val screenHeight = if (rootBounds.bottom > rootBounds.top) rootBounds.bottom else 1920
+        val snapshot = try {
+            PageSnapshot.fromAccessibilityRoot(root, Rect(0, 0, screenWidth, screenHeight), MAX_DEPTH, MAX_NODES)
         } catch (_: Throwable) {
             return null
+        }
+        return findSelfNickname(snapshot)
+    }
+
+    /**
+     * 基于单遍快照读取右半屏头像昵称（零额外 getChild IPC）。
+     * 仅取唯一昵称，取不到/多值返回 null。
+     */
+    fun findSelfNickname(snapshot: PageSnapshot): String? {
+        if (snapshot.nodes.isEmpty()) return null
+        val half = snapshot.contentCenterX
+        val rightNames = LinkedHashSet<String>()
+        for (node in snapshot.nodes) {
+            val desc = node.contentDescription ?: continue
+            if (!desc.endsWith(AVATAR_SUFFIX) || desc.length <= AVATAR_SUFFIX.length) continue
+            if (node.width <= 0 || node.height <= 0) continue
+            if (node.centerX < half) continue
+            val name = desc.removeSuffix(AVATAR_SUFFIX).trim()
+            if (name.isNotEmpty()) rightNames.add(name)
         }
         return if (rightNames.size == 1) rightNames.first() else null
     }

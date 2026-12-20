@@ -3,6 +3,19 @@ package com.tencent.mm.assistant.core
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 
+/** 纯 JVM 可用的边界值（不依赖 Android Rect，供快照与单测使用）。 */
+data class NodeBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val centerX: Int get() = (left + right) / 2
+    val centerY: Int get() = (top + bottom) / 2
+}
+
 /**
  * 无障碍节点树的一层极薄抽象。
  *
@@ -21,6 +34,16 @@ interface NodeTree {
     val childCount: Int
     val isVisibleToUser: Boolean
     fun child(index: Int): NodeTree?
+
+    /**
+     * 纯 JVM 友好的边界读取：默认从 [bounds] 读取标量。
+     * JVM 单测可覆写为纯内存值，避免实例化 Android Rect。
+     */
+    val nodeBounds: NodeBounds
+        get() {
+            val b = bounds
+            return NodeBounds(b.left, b.top, b.right, b.bottom)
+        }
 }
 
 /** 真实无障碍节点 -> NodeTree 的适配器。 */
@@ -48,6 +71,12 @@ class AccessibilityNodeTree(
             return rect
         }
 
+    override val nodeBounds: NodeBounds
+        get() {
+            node.getBoundsInScreen(rect)
+            return NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
+        }
+
     override val childCount: Int
         get() = node.childCount
 
@@ -69,8 +98,22 @@ fun NodeTree.forEachNode(
     maxNodes: Int = DEFAULT_MAX_NODES,
     action: (NodeTree, Int) -> Unit,
 ) {
+    forEachNodeWhile(maxDepth, maxNodes) { node, depth ->
+        action(node, depth)
+        true
+    }
+}
+
+/**
+ * 带早停的前序遍历：visitor 返回 false 时立即中断整棵树遍历。
+ */
+fun NodeTree.forEachNodeWhile(
+    maxDepth: Int = DEFAULT_MAX_DEPTH,
+    maxNodes: Int = DEFAULT_MAX_NODES,
+    visitor: (NodeTree, Int) -> Boolean,
+) {
     val budget = NodeBudget(maxNodes)
-    walk(this, 0, maxDepth, budget, action)
+    walkWhile(this, 0, maxDepth, budget, visitor)
 }
 
 class NodeBudget(private var remaining: Int) {
@@ -86,20 +129,21 @@ class NodeBudget(private var remaining: Int) {
 const val DEFAULT_MAX_DEPTH = 40
 const val DEFAULT_MAX_NODES = 600
 
-private fun walk(
+private fun walkWhile(
     node: NodeTree,
     depth: Int,
     maxDepth: Int,
     budget: NodeBudget,
-    action: (NodeTree, Int) -> Unit,
-) {
-    if (depth > maxDepth || budget.exhausted) return
-    if (!budget.tryConsume()) return
-    action(node, depth)
+    visitor: (NodeTree, Int) -> Boolean,
+): Boolean {
+    if (depth > maxDepth || budget.exhausted) return true
+    if (!budget.tryConsume()) return true
+    if (!visitor(node, depth)) return false
     val n = node.childCount
     for (i in 0 until n) {
-        if (budget.exhausted) return
+        if (budget.exhausted) return true
         val c = node.child(i) ?: continue
-        walk(c, depth + 1, maxDepth, budget, action)
+        if (!walkWhile(c, depth + 1, maxDepth, budget, visitor)) return false
     }
+    return true
 }

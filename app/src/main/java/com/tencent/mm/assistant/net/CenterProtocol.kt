@@ -264,45 +264,77 @@ data class CenterResponse(
         /** TRI-02：AI 摘要最多 140 字符（后端已截断到 120 字 + 省略号，这里再兜一层）。 */
         private const val MAX_AI_SUMMARY = 140
 
-        fun parse(json: String): CenterResponse? = try {
-            val root = JSONObject(json)
-            val action = CenterAction.fromWire(root.optString("action", ""))
-            val hint = root.optStringOrNull("hint")?.take(MAX_HINT)
-            val candidates = ArrayList<Candidate>(MAX_CANDIDATES)
-            val arr = root.optJSONArray("candidates")
-            if (arr != null) {
-                var i = 0
-                while (i < arr.length() && candidates.size < MAX_CANDIDATES) {
-                    val item = arr.optJSONObject(i)
-                    if (item != null) {
-                        candidates.add(
-                            Candidate(
-                                label = item.optStringOrNull("label")?.take(MAX_TEXT).orEmpty(),
-                                confidence = item.optDouble("confidence", 0.0),
-                                evidence = item.optStringOrNull("evidence")?.take(MAX_TEXT).orEmpty(),
-                            )
-                        )
-                    }
-                    i++
+        fun parse(json: String): CenterResponse? {
+            return try {
+                val root = JSONObject(json)
+                val action = CenterAction.fromWire(root.optString("action", ""))
+                val requestId = root.optStringOrNull("request_id")
+                val hint = root.optStringOrNull("hint")?.take(MAX_HINT)
+
+                // 高频 PEEK 轻量快速路径：只解析 badge / request_id / 可选 hint，
+                // 跳过 candidates / his_draft / channel_options / operator_options / archive 等重字段。
+                if (action == CenterAction.PEEK) {
+                    return CenterResponse(
+                        action = action,
+                        hint = hint,
+                        candidates = emptyList(),
+                        requestId = requestId,
+                        badge = root.optStringOrNull("badge")?.take(MAX_TEXT),
+                    )
                 }
+
+                // NONE 且无 hint：无需解析任何面板载荷，直接快速返回。
+                if (action == CenterAction.NONE && hint == null) {
+                    return CenterResponse(
+                        action = action,
+                        hint = null,
+                        candidates = emptyList(),
+                        requestId = requestId,
+                    )
+                }
+
+                val candidates = ArrayList<Candidate>(MAX_CANDIDATES)
+                val arr = root.optJSONArray("candidates")
+                if (arr != null) {
+                    var i = 0
+                    while (i < arr.length() && candidates.size < MAX_CANDIDATES) {
+                        val item = arr.optJSONObject(i)
+                        if (item != null) {
+                            candidates.add(
+                                Candidate(
+                                    label = item.optStringOrNull("label")?.take(MAX_TEXT).orEmpty(),
+                                    confidence = clampConfidence(item.optDouble("confidence", 0.0)),
+                                    evidence = item.optStringOrNull("evidence")?.take(MAX_TEXT).orEmpty(),
+                                )
+                            )
+                        }
+                        i++
+                    }
+                }
+                CenterResponse(
+                    action = action,
+                    hint = hint,
+                    candidates = candidates,
+                    requestId = requestId,
+                    hisDraft = parseHisDraft(root.optJSONObject("his_draft")),
+                    channelOptions = parseChannelOptions(root.optJSONArray("channel_options")),
+                    autoCopyText = root.optStringOrNull("auto_copy_text")?.take(MAX_COPY_TEXT),
+                    badge = root.optStringOrNull("badge")?.take(MAX_TEXT),
+                    operatorOptions = parseOperatorOptions(root.optJSONArray("operator_options")),
+                    archive = parseArchive(root.optJSONObject("archive")),
+                    pendingPhone = root.optStringOrNull("pending_phone")?.take(MAX_TEXT),
+                    pendingMask = root.optStringOrNull("pending_mask")?.take(MAX_TEXT),
+                    phoneSlot = root.optStringOrNull("phone_slot")?.take(MAX_TEXT),
+                )
+            } catch (_: Exception) {
+                null
             }
-            CenterResponse(
-                action = action,
-                hint = hint,
-                candidates = candidates,
-                requestId = root.optStringOrNull("request_id"),
-                hisDraft = parseHisDraft(root.optJSONObject("his_draft")),
-                channelOptions = parseChannelOptions(root.optJSONArray("channel_options")),
-                autoCopyText = root.optStringOrNull("auto_copy_text")?.take(MAX_COPY_TEXT),
-                badge = root.optStringOrNull("badge")?.take(MAX_TEXT),
-                operatorOptions = parseOperatorOptions(root.optJSONArray("operator_options")),
-                archive = parseArchive(root.optJSONObject("archive")),
-                pendingPhone = root.optStringOrNull("pending_phone")?.take(MAX_TEXT),
-                pendingMask = root.optStringOrNull("pending_mask")?.take(MAX_TEXT),
-                phoneSlot = root.optStringOrNull("phone_slot")?.take(MAX_TEXT),
-            )
-        } catch (_: Exception) {
-            null
+        }
+
+        /** 置信度越界/非有限值防御：非法值归 0，其余 clamp 到 [0.0, 1.0]。 */
+        private fun clampConfidence(raw: Double): Double {
+            if (raw.isNaN() || raw.isInfinite()) return 0.0
+            return raw.coerceIn(0.0, 1.0)
         }
 
         private fun parseHisDraft(obj: JSONObject?): HisDraft? {

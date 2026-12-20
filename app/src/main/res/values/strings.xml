@@ -18,6 +18,7 @@
     <string name="settings_center_url_hint">https://center.example.com/api/hub/kf/&lt;device_token&gt;/ingest</string>
     <string name="settings_center_url_masked_note">地址中的设备密钥已掩码显示（保存时不打印任何日志）；不修改将保留原地址，如需更换请清空后输入完整新地址</string>
     <string name="settings_center_url_masked_error">请输入完整的新中控地址（不能保留 *** 掩码）</string>
+    <string name="settings_center_url_scheme_error">中控地址必须以 http:// 或 https:// 开头</string>
     <string name="settings_center_url_https_warning">建议生产环境使用 https:// 中控地址</string>
     <string name="settings_service_alias">客服账号别名（微信号读取失败时兜底）</string>
     <string name="settings_service_alias_hint">例如 kf_001</string>
@@ -59,6 +60,7 @@
     <string name="overlay_list_hint">点每条右侧「复制」即可复制该条内容</string>
     <string name="overlay_more_rows_fmt">还有 %1$d 条未显示（内容过多）</string>
     <string name="overlay_copied">已复制</string>
+    <string name="overlay_copy_failed">复制失败，请重试</string>
     <string name="overlay_title_no_match">未找到记录</string>
     <string name="overlay_no_match_body">未找到该顾客的历史记录</string>
     <string name="overlay_candidate_label_fmt">%1$s</string>

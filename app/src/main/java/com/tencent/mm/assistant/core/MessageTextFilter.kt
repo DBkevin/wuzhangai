@@ -28,27 +28,32 @@ object MessageTextFilter {
     private val PLACEHOLDER_REGEXES = listOf(
         Regex("""^\[[^\[\]]{1,8}]$"""),
         Regex("""^【[^【】]{1,8}】$"""),
-        // 微信语音消息在 bkl 节点里的 text 是时长，如 3" / 15" / 3' 
+        // 微信语音消息在 bkl 节点里的 text 是时长，如 3" / 15" / 3'
         Regex("""^\d{1,3}\s*["'″']$"""),
     )
 
-    /** 微信系统提示（含撤回、验证、群操作等）。 */
+    /**
+     * 纯包含型系统提示：用线性 `contains` 替代 15 个 `.*keyword.*` 回溯正则。
+     */
+    private val SYSTEM_HINT_SUBSTRINGS = listOf(
+        "撤回了一条消息",
+        "开启了朋友验证",
+        "通过了好友验证",
+        "以上是打招呼的内容",
+        "加入了群聊",
+        "移出了群聊",
+        "你已添加了",
+        "消息已发出，但被对方拒收了",
+        "对方开启了好友验证",
+        "该消息类型暂不能展示",
+        "此消息已过期",
+        "拍了拍",
+    )
+
+    /** 仍需正则顺序约束的复杂系统提示（如「已添加...为好友」）。 */
     private val SYSTEM_HINT_REGEXES = listOf(
-        Regex(""".*撤回了一条消息.*"""),
         Regex(""".*已添加.*为好友.*"""),
-        Regex(""".*开启了朋友验证.*"""),
-        Regex(""".*通过了好友验证.*"""),
-        Regex(""".*以上是打招呼的内容.*"""),
-        Regex(""".*加入了群聊.*"""),
-        Regex(""".*邀请.*加入了群聊.*"""),
-        Regex(""".*移出了群聊.*"""),
-        Regex(""".*你已添加了.*"""),
         Regex(""".*现在是.*的朋友.*"""),
-        Regex(""".*消息已发出，但被对方拒收了.*"""),
-        Regex(""".*对方开启了好友验证.*"""),
-        Regex(""".*该消息类型暂不能展示.*"""),
-        Regex(""".*此消息已过期.*"""),
-        Regex(""".*拍了拍.*"""),
     )
 
     private val SYSTEM_HINT_EXACTS = setOf(
@@ -76,14 +81,21 @@ object MessageTextFilter {
 
     fun isSystemHint(text: String): Boolean {
         if (SYSTEM_HINT_EXACTS.contains(text)) return true
-        // 中性系统提示通常居中且以「」或【】包裹，或整条以"你"开头描述动作
-        return SYSTEM_HINT_REGEXES.any { it.matches(text) }
+        for (keyword in SYSTEM_HINT_SUBSTRINGS) {
+            if (text.contains(keyword)) return true
+        }
+        for (regex in SYSTEM_HINT_REGEXES) {
+            if (regex.matches(text)) return true
+        }
+        return false
     }
 
     fun isUiNoise(text: String): Boolean = UI_NOISE_EXACTS.contains(text)
 
     /**
      * 是否可以作为一条"顾客/客服说的话"回传。
+     *
+     * 热路径全部使用对象级预编译正则与纯字符循环，零临时 Regex 编译/零临时对象。
      */
     fun isDisplayableMessage(text: String): Boolean {
         val t = text.trim()
@@ -93,10 +105,40 @@ object MessageTextFilter {
         if (isPlaceholder(t)) return false
         if (isSystemHint(t)) return false
         if (isUiNoise(t)) return false
-        // 纯符号/纯数字串（如红点计数、未读角标）；11 位大陆手机号例外
-        if (t.matches(Regex("""^[\d\s.,:;\-+%]+$""")) && !MAINLAND_MOBILE_RE.matches(t)) return false
-        if (t.matches(Regex("""^[^\p{L}\p{N}]+$"""))) return false
+        // 纯数字/空格/标点串（如红点计数、未读角标）；11 位大陆手机号例外
+        if (isNumericOnlyNoise(t) && !MAINLAND_MOBILE_RE.matches(t)) return false
+        if (isSymbolOnly(t)) return false
         return true
+    }
+
+    /** 等价于 `^[\d\s.,:;\-+%]+$`，用纯字符循环零分配实现（与 Java 默认 \d/\s 的 ASCII 语义一致）。 */
+    private fun isNumericOnlyNoise(s: String): Boolean {
+        for (i in 0 until s.length) {
+            val c = s[i]
+            val allowed = (c in '0'..'9') ||
+                c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C' ||
+                c == '.' || c == ',' || c == ':' || c == ';' || c == '-' || c == '+' || c == '%'
+            if (!allowed) return false
+        }
+        return true
+    }
+
+    /** 等价于 `^[^\p{L}\p{N}]+$`（字符串非空由调用方保证）。 */
+    private fun isSymbolOnly(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (isLetterOrNumber(s[i])) return false
+        }
+        return true
+    }
+
+    private fun isLetterOrNumber(c: Char): Boolean {
+        if (Character.isLetter(c)) return true
+        return when (Character.getType(c)) {
+            Character.DECIMAL_DIGIT_NUMBER.toInt(),
+            Character.LETTER_NUMBER.toInt(),
+            Character.OTHER_NUMBER.toInt() -> true
+            else -> false
+        }
     }
 
     const val MAX_MESSAGE_LENGTH = 500

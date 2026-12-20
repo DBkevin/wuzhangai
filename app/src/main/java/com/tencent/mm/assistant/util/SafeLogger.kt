@@ -1,6 +1,8 @@
 package com.tencent.mm.assistant.util
 
 import android.util.Log
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 /**
  * 本地日志。
@@ -38,11 +40,14 @@ class SafeLogger(private val settings: SettingsStore) {
     }
 
     private fun write(tag: String, detail: String) {
+        // 直接读 SettingsStore 内存快照：日志关闭时 0 次 SharedPreferences 锁。
         if (!settings.localLogEnabled) return
         try {
+            val ts = LOG_TIME_FORMATTER.format(LocalTime.now())
             // 只进 logcat 与内存环形日志，不落盘任何聊天内容。
-            Log.i(LOG_TAG, "$tag $detail")
-            RingLog.add("$tag $detail")
+            val line = "$ts $tag $detail"
+            Log.i(LOG_TAG, line)
+            RingLog.add(line)
         } catch (_: Throwable) {
             // 日志失败绝不影响主流程
         }
@@ -56,6 +61,8 @@ class SafeLogger(private val settings: SettingsStore) {
 
     companion object {
         const val LOG_TAG = "KfReadOnly"
+
+        private val LOG_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 
         fun snapshot(): List<String> = RingLog.snapshot()
     }

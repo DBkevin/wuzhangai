@@ -48,6 +48,14 @@ class HintCopyHelperTest {
     }
 
     @Test
+    fun `14-digit number is not truncated into dossier number`() {
+        // 14 位长数字不得被错误截断成前 13 位。
+        assertNull(HintCopyHelper.extractDossierNo("#12345678901234"))
+        assertNull(HintCopyHelper.extractDossierNo("订单号 #12345678901234 待核对"))
+        assertNull(HintCopyHelper.dossierCopyText("#12345678901234"))
+    }
+
+    @Test
     fun `script row copies body without prefix`() {
         val line = "💬【话术建议】先报可用积分与可抵扣项目，再顺势邀约到店体验"
         assertEquals(
@@ -73,6 +81,23 @@ class HintCopyHelperTest {
             "来源：医美APP / 美团",
             "余次：光子嫩肤×2",
             "摘要：顾客关注超光子与补水",
+        )
+        for (line in statusLines) {
+            assertTrue("应判定为状态行: $line", HintCopyHelper.isStatusLine(line))
+            assertNull("状态行不应可复制: $line", HintCopyHelper.copyableRowText(line))
+        }
+    }
+
+    @Test
+    fun `status rows tolerate plain warning halfwidth colon and leading bullets`() {
+        val statusLines = listOf(
+            "⚠ 保护期档案待确认",
+            "⚠ 归属：李贝贝",
+            "归属: 张三",
+            "• 归属：张三",
+            "• 归属: 张三",
+            "- 来源: 美团",
+            "摘要: 顾客关注补水",
         )
         for (line in statusLines) {
             assertTrue("应判定为状态行: $line", HintCopyHelper.isStatusLine(line))
