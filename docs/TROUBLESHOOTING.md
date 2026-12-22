@@ -269,6 +269,44 @@ y=1516  x=1324  content-desc='旺仔小李头像'      ← 自己（屏幕右半
 
 ---
 
+## 坑：微信 8.0.81 起所有页面 `no_container`（节点树被清空）
+
+**现象（2026-12-22 实测）**
+
+- 单聊页悬浮球可显示，但点击提示「请先点进顾客单聊页」。
+- `KfReadOnly` 轮询一直报 `detect skip:no_container`；`adb shell uiautomator dump` 也只得到 1 个空节点。
+- 临时结构日志：`SNAP no_container n=1 ... root cc=0 cls=- b=0,0,0,0`，但 `pkg=com.tencent.mm`、窗口 active/focused；同一服务读 `com.android.systemui` 状态栏窗口有 46 个节点。
+- A/B 对照：微信 8.0.81 更新前正常；更新后旧 APK（`e304ff9` 之前的 `92011c0` 也可复现）与新 APK 都 `no_container`，**不是 App 性能优化提交的回归**。设备微信 `versionName=8.0.81`、`lastUpdateTime=2026-12-21 07:01:46`。
+
+**根因**
+
+微信 8.0.81 的反自动化代码在 `com.tencent.mm.accessibility.core.MMAccessibilityDelegateWrap.onInitializeAccessibilityNodeInfo`：
+`AccUtil.isAccessibilityEnabled()` 为 false 且 `IAccExptService.needClearNodeInfo()` 为 true 时直接返回清空节点（`class=null, bounds=0, childCount=0`）。
+`AccExptService.hasAccServiceInWhiteList()` 只放行服务端下发的白名单包名/签名（系统服务或签名命中）。我们的 `com.tencent.mm.assistant` 不在白名单，旧的“类名伪装成 SelectToSpeak”已经不够。
+`flagIncludeNotImportantViews`、`accessibilityDataSensitive=yes`、`isAccessibilityTool=true` 均无法解决（实测 `svcinfo flags=82`、`tool=true`、`rootSensitive=false`，仍为空）。
+
+**当前修复（08b9a18）**
+
+利用 `AccUtil.isAccessibilityEnabled()` 的另一条放行条件：**系统触摸探索模式已启用**。
+
+1. `accessibility_service_config.xml` 增加 `android:canRequestTouchExplorationMode="true"`（不声明 `canPerformGestures`，仍无手势/点击/输入 action）。
+2. `SelectToSpeakService.onServiceConnected()` 里给 `serviceInfo.flags` 加 `AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE`。
+3. 安装后需要**重新启用无障碍服务并重启一次微信**，微信进程才会按新的 touch exploration 状态判定；之后单聊识别恢复。
+
+**验证**
+
+- `dumpsys accessibility`：`touchExplorationEnabled=true`，Bound capabilities 由 1 变为 3。
+- 同一个微信 8.0.81：单聊 `detect ok title_len=2 msgs=9` 稳定每轮成功；点悬浮球发出 `http code=200` 并 `overlay_shown`（面板正常打开，不再提示请先点进单聊页）。
+- 根节点从 `important=false visible=false cc=0` 恢复为 `important=true visible=true class=FrameLayout cc=3`。
+
+**副作用与现场处理**
+
+- 开启后系统进入触摸探索模式（服务绑定期内）。实测 `adb input tap` 仍可打开单聊与点球；若现场觉得单指触摸行为变化，先记录现象再评估；该模式不是我们的手势 Action，仍保持 100% 只读。
+- 荣耀安全中心在首次加载该能力时会跳到「病毒查杀 / 风险应用白名单」页面，并可能把 `SYSTEM_ALERT_WINDOW` 改成 `ignore`：表现为 `overlay_no_permission`、悬浮球消失。执行 `adb shell appops set com.tencent.mm.assistant SYSTEM_ALERT_WINDOW allow`，再回微信即可恢复（本次已恢复并验证面板能打开）。
+- 微信后续升级可能再次改变 `AccUtil.isAccessibilityEnabled()` 或白名单逻辑；如复发，先查 `/data/app/.../base.apk` 中 `accessibility.core` 类和 `needClearNodeInfo` 调用，而不是只怀疑 `ChatScreenDetector`。
+
+---
+
 ## 附：诊断日志速查表
 
 日志 TAG：`KfReadOnly`。开关：设置页「本地日志」。
