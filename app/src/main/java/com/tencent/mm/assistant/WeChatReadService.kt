@@ -340,6 +340,12 @@ open class WeChatReadService : AccessibilityService() {
             recordScanObservation("not_wechat")
             return
         }
+        // 临时诊断：确认 WeChat 8.0.81 的根节点是否被标记为敏感数据。
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                android.util.Log.i("KfReadOnly", "SNAP rootSensitive=" + root.isAccessibilityDataSensitive)
+            }
+        } catch (_: Throwable) {}
 
         isWechatForeground = true
         application.overlay.setWechatForeground(true)
