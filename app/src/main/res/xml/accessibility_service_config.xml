@@ -5,20 +5,23 @@
   硬性边界（与 PRD 第一章一致）：
   * canRetrieveWindowContent = true        —— 仅读取窗口节点树
   * canPerformGestures        不声明       —— 不具备手势/输入能力
-  * canTakeScreenshot         不声明       —— 不使用无障碍截屏
-  * 事件类型仅 TYPE_WINDOW_STATE_CHANGED 与 TYPE_WINDOW_CONTENT_CHANGED
-  * flags 包含 FLAG_REPORT_VIEW_IDS
+   * canTakeScreenshot         不声明       —— 不使用无障碍截屏
+   * 事件类型仅 TYPE_WINDOW_STATE_CHANGED 与 TYPE_WINDOW_CONTENT_CHANGED
+   * flags 包含 FLAG_REPORT_VIEW_IDS
+   * canRequestTouchExplorationMode：
+       WeChat 8.0.81 的 MMAccessibilityDelegateWrap 会按“是否已启用无障碍白名单”
+       清空第三方服务的节点树；系统处于触摸探索模式时其 AccUtil.isAccessibilityEnabled()
+       返回 true，可避免 clearInfo。服务只请求触摸探索，不声明 canPerformGestures，
+       不发送任何手势、点击或输入 action。
 
   注意：本文件刻意不包含任何可写能力开关。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
     android:canRequestTouchExplorationMode="true"
-    android:accessibilityDataSensitive="yes"
-    android:isAccessibilityTool="true"
     android:description="@string/accessibility_service_description"
     android:notificationTimeout="100"
     android:packageNames="com.tencent.mm"

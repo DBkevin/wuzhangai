@@ -28,15 +28,6 @@ class SelectToSpeakService : WeChatReadService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         applyDisguisePackageName()
-        try {
-            val info = serviceInfo
-            android.util.Log.i(
-                "KfReadOnly",
-                "SNAP svcinfo flags=" + (info?.flags ?: -1) +
-                    " pkgNames=" + (info?.packageNames?.joinToString(",") ?: "-") +
-                    " tool=" + (info != null && android.os.Build.VERSION.SDK_INT >= 31 && info.isAccessibilityTool),
-            )
-        } catch (_: Throwable) {}
     }
 
     /**
@@ -57,7 +48,11 @@ class SelectToSpeakService : WeChatReadService() {
     private fun applyDisguisePackageName() {
         try {
             val info = serviceInfo ?: return
-            info.packageNames = arrayOf(WECHAT_PACKAGE)
+            info.packageNames = arrayOf(DISGUISED_PACKAGE_NAME, WECHAT_PACKAGE)
+            // WeChat 8.0.81 起：未被其无障碍白名单放行时，微信会通过
+            // MMAccessibilityDelegateWrap.onInitializeAccessibilityNodeInfo 清空节点。
+            // 系统处于触摸探索模式时微信 AccUtil.isAccessibilityEnabled() 为真，
+            // 不再清空节点。本服务只声明并请求触摸探索，不实现手势发送/点击/输入能力。
             info.flags = info.flags or AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE
             serviceInfo = info
         } catch (_: Throwable) {

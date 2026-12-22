@@ -107,8 +107,6 @@ open class WeChatReadService : AccessibilityService() {
 
     /** 诊断：已输出的事件日志条数（限流，避免刷爆 logcat）。 */
     private var eventLogCount = 0
-    /** 一次性结构诊断：微信改版导致 no_container 时只记录前 3 次快照统计。 */
-    private var noContainerDiagLeft = 3
 
     /** 轮询是否已启动。 */
     private var polling = false
@@ -340,24 +338,6 @@ open class WeChatReadService : AccessibilityService() {
             recordScanObservation("not_wechat")
             return
         }
-        // 临时诊断：确认 WeChat 8.0.81 的根节点是否被标记为敏感数据。
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= 34) {
-                android.util.Log.i("KfReadOnly", "SNAP rootSensitive=" + root.isAccessibilityDataSensitive)
-            }
-        } catch (_: Throwable) {}
-        try {
-            android.util.Log.i(
-                "KfReadOnly",
-                "SNAP rootFlags important=" + root.isImportantForAccessibility +
-                    " visible=" + root.isVisibleToUser +
-                    " focusable=" + root.isFocusable +
-                    " windowId=" + root.windowId +
-                    " pkg=" + (root.packageName?.toString() ?: "-") +
-                    " cls=" + shortClass(root.className?.toString()) +
-                    " cc=" + root.childCount,
-            )
-        } catch (_: Throwable) {}
 
         isWechatForeground = true
         application.overlay.setWechatForeground(true)
@@ -572,35 +552,6 @@ open class WeChatReadService : AccessibilityService() {
         if (eventLogCount < MAX_EVENT_LOGS) {
             eventLogCount++
             app?.logger?.event("evt t=" + eventType + " pkg=" + eventPackage)
-            if (eventLogCount <= 5) {
-                try {
-                    val src = event.source
-                    val textLens = event.text?.joinToString(",") { it?.length?.toString() ?: "-" } ?: "-"
-                    val sensitive = if (android.os.Build.VERSION.SDK_INT >= 34) {
-                        event.isAccessibilityDataSensitive.toString()
-                    } else "-"
-                    val sb = Rect()
-                    try { src?.getBoundsInScreen(sb) } catch (_: Throwable) {}
-                    val srcTree = if (src != null && src.childCount > 0) {
-                        try {
-                            val s = PageSnapshot.fromAccessibilityRoot(src, currentScreenRect(), maxNodes = 80)
-                            " n=${s.nodes.size} trunc=${s.truncated} maxD=${s.nodes.maxOfOrNull { it.depth } ?: -1}" +
-                                " vis=${s.nodes.count { it.isVisibleToUser }} cc2=${s.nodes.count { it.childCount >= 2 }}"
-                        } catch (_: Throwable) { " fail" }
-                    } else ""
-                    android.util.Log.i(
-                        "KfReadOnly",
-                        "SNAP evt sensitive=$sensitive textCount=${event.text?.size ?: 0} textLens=$textLens" +
-                            " change=${event.contentChangeTypes} srcCc=${src?.childCount ?: -1}" +
-                            " srcCls=${shortClass(src?.className?.toString())} srcVis=${src?.isVisibleToUser ?: false}" +
-                            " srcWid=${src?.windowId ?: -1} srcTxtLen=${src?.text?.length ?: -1}" +
-                            " srcDescLen=${src?.contentDescription?.length ?: -1}" +
-                            " srcB=${sb.left},${sb.top},${sb.right},${sb.bottom} srcTree=$srcTree",
-                    )
-                } catch (_: Throwable) {
-                    android.util.Log.i("KfReadOnly", "SNAP evt diag_failed")
-                }
-            }
         }
 
         // 收到新事件：立刻退出空闲退避，恢复 2 秒轮询节拍。
@@ -711,127 +662,12 @@ open class WeChatReadService : AccessibilityService() {
         )
 
         if (result is ExtractResult.NotSingleChat) {
-            if (result.reason == "no_container") {
-                logNoContainerSnapshot(snapshot)
-            }
             handleNotSingleChat(application)
             return "not_single|${result.reason}"
         }
         val payload = payloadOf(result) ?: return "unknown"
         applyChat(application, payload)
         return chatObservationKey(application, payload)
-    }
-
-    /**
-     * 临时诊断：仅记录节点数量、类名、坐标、子节点数、可见性等结构数据，
-     * 绝不记录 text/contentDescription 原文。no_container 时最多记录 3 次。
-     */
-    private fun logNoContainerSnapshot(snapshot: PageSnapshot) {
-        if (noContainerDiagLeft <= 0) return
-        noContainerDiagLeft--
-        try {
-            val nodes = snapshot.nodes
-            var visible = 0
-            var child2 = 0
-            var tall = 0
-            val minHeight = (snapshot.height * 0.35f).toInt()
-            var maxDepth = 0
-            for (n in nodes) {
-                if (n.isVisibleToUser) visible++
-                if (n.childCount >= 2) child2++
-                if (n.height >= minHeight) tall++
-                if (n.depth > maxDepth) maxDepth = n.depth
-            }
-            val head = "SNAP no_container n=" + nodes.size + " trunc=" + snapshot.truncated +
-                " screen=" + snapshot.screenLeft + "," + snapshot.screenTop + "-" +
-                snapshot.screenRight + "," + snapshot.screenBottom +
-                " vis=" + visible + " cc2=" + child2 + " tall=" + tall + " maxDepth=" + maxDepth
-            android.util.Log.i("KfReadOnly", head)
-            val roots = nodes.firstOrNull()
-            if (roots != null) {
-                android.util.Log.i(
-                    "KfReadOnly",
-                    "SNAP root cls=" + shortClass(roots.className) + " cc=" + roots.childCount +
-                        " b=" + roots.left + "," + roots.top + "," + roots.right + "," + roots.bottom +
-                        " vis=" + roots.isVisibleToUser + " depth=" + roots.depth,
-                )
-            }
-            if (noContainerDiagLeft == 2) {
-                logWindowListDiagnostic()
-            }
-            val byHeight = nodes.sortedByDescending { it.height }.take(12)
-            for (n in byHeight) {
-                android.util.Log.i(
-                    "KfReadOnly",
-                    "SNAP tall i=" + n.index + " d=" + n.depth + " cls=" + shortClass(n.className) +
-                        " cc=" + n.childCount + " b=" + n.left + "," + n.top + "," + n.right + "," + n.bottom +
-                        " vis=" + (if (n.isVisibleToUser) 1 else 0) +
-                        " textLen=" + (n.text?.length ?: -1) + " descLen=" + (n.contentDescription?.length ?: -1),
-                )
-            }
-            val byChildren = nodes.sortedByDescending { it.childCount }.take(8)
-            for (n in byChildren) {
-                android.util.Log.i(
-                    "KfReadOnly",
-                    "SNAP kid i=" + n.index + " d=" + n.depth + " cls=" + shortClass(n.className) +
-                        " cc=" + n.childCount + " b=" + n.left + "," + n.top + "," + n.right + "," + n.bottom +
-                        " vis=" + (if (n.isVisibleToUser) 1 else 0),
-                )
-            }
-        } catch (_: Throwable) {
-            android.util.Log.i("KfReadOnly", "SNAP log_failed")
-        }
-    }
-
-    /** 临时诊断：记录无障碍窗口列表及每个窗口根节点的结构，不记录任何文本/标题。 */
-    private fun logWindowListDiagnostic() {
-        try {
-            val ws = this.windows
-            android.util.Log.i("KfReadOnly", "SNAP windows count=" + (ws?.size ?: -1))
-            if (ws == null) return
-            for ((idx, w) in ws.withIndex()) {
-                val r = try { w.root } catch (_: Throwable) { null }
-                var titleLen = -1
-                try { titleLen = w.title?.length ?: -1 } catch (_: Throwable) {}
-                val head = "SNAP win idx=$idx id=${w.id} type=${w.type} active=${w.isActive} focused=${w.isFocused}" +
-                    " layer=${w.layer} rootNull=${r == null} titleLen=$titleLen"
-                android.util.Log.i("KfReadOnly", head)
-                if (r != null) {
-                    val b = try {
-                        val rect = Rect(); r.getBoundsInScreen(rect); rect
-                    } catch (_: Throwable) { null }
-                    val pkg = try { r.packageName?.toString() ?: "-" } catch (_: Throwable) { "-" }
-                    val cc = try { r.childCount } catch (_: Throwable) { -1 }
-                    val vis = try { r.isVisibleToUser } catch (_: Throwable) { false }
-                    android.util.Log.i(
-                        "KfReadOnly",
-                        "SNAP winroot idx=$idx cls=${shortClass(try { r.className?.toString() } catch (_: Throwable) { null })}" +
-                            " cc=$cc pkg=$pkg vis=$vis b=${b?.left},${b?.top},${b?.right},${b?.bottom}",
-                    )
-                    if (cc > 0) {
-                        try {
-                            val s = PageSnapshot.fromAccessibilityRoot(r, currentScreenRect(), maxNodes = 120)
-                            android.util.Log.i(
-                                "KfReadOnly",
-                                "SNAP winpeek idx=$idx nodes=${s.nodes.size} trunc=${s.truncated} maxDepth=" +
-                                    (s.nodes.maxOfOrNull { it.depth } ?: -1) +
-                                    " visible=${s.nodes.count { it.isVisibleToUser }} cc2=${s.nodes.count { it.childCount >= 2 }}",
-                            )
-                        } catch (_: Throwable) {
-                            android.util.Log.i("KfReadOnly", "SNAP winpeek idx=$idx failed")
-                        }
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            android.util.Log.i("KfReadOnly", "SNAP windows failed")
-        }
-    }
-
-    private fun shortClass(name: String?): String {
-        if (name.isNullOrBlank()) return "-"
-        val s = name.substringAfterLast('.')
-        return if (s.length > 28) s.substring(0, 28) else s
     }
 
     /**
