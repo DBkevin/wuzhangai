@@ -15,9 +15,10 @@
 | 本 README | 安装、配置、权限、验证只读 |
 | [docs/INTEGRATION.md](docs/INTEGRATION.md) | ⭐ **中控对接文档**：全部接口、字段、时序、频率、失败处理、联调清单 |
 | [docs/UI-FIELDS.md](docs/UI-FIELDS.md) | **界面字段全清单**：聊天页/资料页每个节点有哪些字段、能读到什么、读不到什么 |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | **故障排查手册**：8 个已踩过的坑 + 快速自检 + 日志速查表 |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | **故障排查手册**：9 个已踩过的坑 + 快速自检 + 日志速查表 |
 | [docs/IDENTITY-LINKING.md](docs/IDENTITY-LINKING.md) | **身份关联设计**：聊天页 ↔ 资料页如何认定为同一人 |
 | [docs/IDENTITY-MATCHING-AND-BACKFILL.md](docs/IDENTITY-MATCHING-AND-BACKFILL.md) | **身份匹配与缺失字段补录复盘**：三键优先级、手机号/微信号/开发人补录缺口与跨仓统一修复清单 |
+| [docs/INCIDENT-2026-12-22-WECHAT-8081.md](docs/INCIDENT-2026-12-22-WECHAT-8081.md) | **事故复盘（2026-12-22）**：微信 8.0.81 清空无障碍节点树的根因、最终修复、两次触摸副作用、荣耀风险白名单/权限恢复 SOP 与复发排查 |
 
 > 遇到"没反应"，先看 TROUBLESHOOTING 的「三分钟快速自检」，90% 的问题在那 6 条命令里。
 
@@ -42,6 +43,7 @@
 
 * **目的**：微信对第三方无障碍服务做节点混淆（text 取不到），伪装成系统"选择朗读"服务可绕过该混淆，拿到真实节点文本。
 * **边界**：伪装只服务于"读取"。`accessibility_service_config.xml` 未声明 `canPerformGestures` / `canTakeScreenshot`，代码中也不存在任何写入或手势调用。业务实现在 `WeChatReadService`（`WeChatReadService.kt` 文件头有完整边界声明）。
+* **2026-12-22 微信 8.0.81 兼容增补**：仅靠类名/包名伪装已不能通过微信第三方无障碍白名单校验（会把节点树清空，表现为 `detect skip:no_container`）。服务现在额外声明 `canRequestTouchExplorationMode`、请求系统触摸探索，并用 `setTouchExplorationPassthroughRegion` 全屏透传恢复单指单击；仍不声明手势/输入能力。根因、试错与荣耀「风险应用白名单」弹窗处理见 [事故复盘](docs/INCIDENT-2026-12-22-WECHAT-8081.md)。
 
 ## 2. 工程结构
 
