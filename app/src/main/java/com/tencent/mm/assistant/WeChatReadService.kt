@@ -346,6 +346,18 @@ open class WeChatReadService : AccessibilityService() {
                 android.util.Log.i("KfReadOnly", "SNAP rootSensitive=" + root.isAccessibilityDataSensitive)
             }
         } catch (_: Throwable) {}
+        try {
+            android.util.Log.i(
+                "KfReadOnly",
+                "SNAP rootFlags important=" + root.isImportantForAccessibility +
+                    " visible=" + root.isVisibleToUser +
+                    " focusable=" + root.isFocusable +
+                    " windowId=" + root.windowId +
+                    " pkg=" + (root.packageName?.toString() ?: "-") +
+                    " cls=" + shortClass(root.className?.toString()) +
+                    " cc=" + root.childCount,
+            )
+        } catch (_: Throwable) {}
 
         isWechatForeground = true
         application.overlay.setWechatForeground(true)

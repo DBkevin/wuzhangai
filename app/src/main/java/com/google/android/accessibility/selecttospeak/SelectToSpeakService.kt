@@ -27,6 +27,15 @@ class SelectToSpeakService : WeChatReadService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         applyDisguisePackageName()
+        try {
+            val info = serviceInfo
+            android.util.Log.i(
+                "KfReadOnly",
+                "SNAP svcinfo flags=" + (info?.flags ?: -1) +
+                    " pkgNames=" + (info?.packageNames?.joinToString(",") ?: "-") +
+                    " tool=" + (info != null && android.os.Build.VERSION.SDK_INT >= 31 && info.isAccessibilityTool),
+            )
+        } catch (_: Throwable) {}
     }
 
     /**
