@@ -107,6 +107,8 @@ open class WeChatReadService : AccessibilityService() {
 
     /** 诊断：已输出的事件日志条数（限流，避免刷爆 logcat）。 */
     private var eventLogCount = 0
+    /** 一次性结构诊断：微信改版导致 no_container 时只记录前 3 次快照统计。 */
+    private var noContainerDiagLeft = 3
 
     /** 轮询是否已启动。 */
     private var polling = false
@@ -662,12 +664,79 @@ open class WeChatReadService : AccessibilityService() {
         )
 
         if (result is ExtractResult.NotSingleChat) {
+            if (result.reason == "no_container") {
+                logNoContainerSnapshot(snapshot)
+            }
             handleNotSingleChat(application)
             return "not_single|${result.reason}"
         }
         val payload = payloadOf(result) ?: return "unknown"
         applyChat(application, payload)
         return chatObservationKey(application, payload)
+    }
+
+    /**
+     * 临时诊断：仅记录节点数量、类名、坐标、子节点数、可见性等结构数据，
+     * 绝不记录 text/contentDescription 原文。no_container 时最多记录 3 次。
+     */
+    private fun logNoContainerSnapshot(snapshot: PageSnapshot) {
+        if (noContainerDiagLeft <= 0) return
+        noContainerDiagLeft--
+        try {
+            val nodes = snapshot.nodes
+            var visible = 0
+            var child2 = 0
+            var tall = 0
+            val minHeight = (snapshot.height * 0.35f).toInt()
+            var maxDepth = 0
+            for (n in nodes) {
+                if (n.isVisibleToUser) visible++
+                if (n.childCount >= 2) child2++
+                if (n.height >= minHeight) tall++
+                if (n.depth > maxDepth) maxDepth = n.depth
+            }
+            val head = "SNAP no_container n=" + nodes.size + " trunc=" + snapshot.truncated +
+                " screen=" + snapshot.screenLeft + "," + snapshot.screenTop + "-" +
+                snapshot.screenRight + "," + snapshot.screenBottom +
+                " vis=" + visible + " cc2=" + child2 + " tall=" + tall + " maxDepth=" + maxDepth
+            android.util.Log.i("KfReadOnly", head)
+            val roots = nodes.firstOrNull()
+            if (roots != null) {
+                android.util.Log.i(
+                    "KfReadOnly",
+                    "SNAP root cls=" + shortClass(roots.className) + " cc=" + roots.childCount +
+                        " b=" + roots.left + "," + roots.top + "," + roots.right + "," + roots.bottom +
+                        " vis=" + roots.isVisibleToUser + " depth=" + roots.depth,
+                )
+            }
+            val byHeight = nodes.sortedByDescending { it.height }.take(12)
+            for (n in byHeight) {
+                android.util.Log.i(
+                    "KfReadOnly",
+                    "SNAP tall i=" + n.index + " d=" + n.depth + " cls=" + shortClass(n.className) +
+                        " cc=" + n.childCount + " b=" + n.left + "," + n.top + "," + n.right + "," + n.bottom +
+                        " vis=" + (if (n.isVisibleToUser) 1 else 0) +
+                        " textLen=" + (n.text?.length ?: -1) + " descLen=" + (n.contentDescription?.length ?: -1),
+                )
+            }
+            val byChildren = nodes.sortedByDescending { it.childCount }.take(8)
+            for (n in byChildren) {
+                android.util.Log.i(
+                    "KfReadOnly",
+                    "SNAP kid i=" + n.index + " d=" + n.depth + " cls=" + shortClass(n.className) +
+                        " cc=" + n.childCount + " b=" + n.left + "," + n.top + "," + n.right + "," + n.bottom +
+                        " vis=" + (if (n.isVisibleToUser) 1 else 0),
+                )
+            }
+        } catch (_: Throwable) {
+            android.util.Log.i("KfReadOnly", "SNAP log_failed")
+        }
+    }
+
+    private fun shortClass(name: String?): String {
+        if (name.isNullOrBlank()) return "-"
+        val s = name.substringAfterLast('.')
+        return if (s.length > 28) s.substring(0, 28) else s
     }
 
     /**
