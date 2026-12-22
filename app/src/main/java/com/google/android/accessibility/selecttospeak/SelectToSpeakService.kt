@@ -1,7 +1,7 @@
 package com.google.android.accessibility.selecttospeak
 
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityServiceInfo
+import android.accessibilityservice.AccessibilityServiceInfo
 import com.tencent.mm.assistant.WeChatReadService
 
 /**
