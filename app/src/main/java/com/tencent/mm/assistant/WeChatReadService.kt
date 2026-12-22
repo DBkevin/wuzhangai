@@ -579,11 +579,23 @@ open class WeChatReadService : AccessibilityService() {
                     val sensitive = if (android.os.Build.VERSION.SDK_INT >= 34) {
                         event.isAccessibilityDataSensitive.toString()
                     } else "-"
+                    val sb = Rect()
+                    try { src?.getBoundsInScreen(sb) } catch (_: Throwable) {}
+                    val srcTree = if (src != null && src.childCount > 0) {
+                        try {
+                            val s = PageSnapshot.fromAccessibilityRoot(src, currentScreenRect(), maxNodes = 80)
+                            " n=${s.nodes.size} trunc=${s.truncated} maxD=${s.nodes.maxOfOrNull { it.depth } ?: -1}" +
+                                " vis=${s.nodes.count { it.isVisibleToUser }} cc2=${s.nodes.count { it.childCount >= 2 }}"
+                        } catch (_: Throwable) { " fail" }
+                    } else ""
                     android.util.Log.i(
                         "KfReadOnly",
                         "SNAP evt sensitive=$sensitive textCount=${event.text?.size ?: 0} textLens=$textLens" +
                             " change=${event.contentChangeTypes} srcCc=${src?.childCount ?: -1}" +
-                            " srcCls=${shortClass(src?.className?.toString())} srcVis=${src?.isVisibleToUser ?: false}",
+                            " srcCls=${shortClass(src?.className?.toString())} srcVis=${src?.isVisibleToUser ?: false}" +
+                            " srcWid=${src?.windowId ?: -1} srcTxtLen=${src?.text?.length ?: -1}" +
+                            " srcDescLen=${src?.contentDescription?.length ?: -1}" +
+                            " srcB=${sb.left},${sb.top},${sb.right},${sb.bottom} srcTree=$srcTree",
                     )
                 } catch (_: Throwable) {
                     android.util.Log.i("KfReadOnly", "SNAP evt diag_failed")
