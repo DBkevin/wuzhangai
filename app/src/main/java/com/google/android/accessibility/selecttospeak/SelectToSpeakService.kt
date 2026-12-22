@@ -2,6 +2,11 @@ package com.google.android.accessibility.selecttospeak
 
 import android.view.accessibility.AccessibilityEvent
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.graphics.Region
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.WindowManager
 import com.tencent.mm.assistant.WeChatReadService
 
 /**
@@ -28,6 +33,28 @@ class SelectToSpeakService : WeChatReadService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         applyDisguisePackageName()
+        allowNormalTouchWhileExploring()
+    }
+
+    /**
+     * 保留系统触摸探索状态（微信 8.0.81 靠它判断无障碍可用），同时把全屏设为
+     * 触摸探索透传区域：单击/滑动按原生触摸事件交给微信，不需要“两次触摸”。
+     * 这是把系统的手势探索截流排除掉，不发送任何手势、点击或输入 action。
+     */
+    private fun allowNormalTouchWhileExploring() {
+        if (Build.VERSION.SDK_INT < 31) return
+        try {
+            val wm = getSystemService(WindowManager::class.java) ?: return
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                val fullScreen = Region(0, 0, metrics.widthPixels, metrics.heightPixels)
+                setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, fullScreen)
+            }
+        } catch (_: Throwable) {
+            // 透传区域设置失败不应影响只读识别本身
+        }
     }
 
     /**
