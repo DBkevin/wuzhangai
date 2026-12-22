@@ -709,6 +709,9 @@ open class WeChatReadService : AccessibilityService() {
                         " vis=" + roots.isVisibleToUser + " depth=" + roots.depth,
                 )
             }
+            if (noContainerDiagLeft == 2) {
+                logWindowListDiagnostic()
+            }
             val byHeight = nodes.sortedByDescending { it.height }.take(12)
             for (n in byHeight) {
                 android.util.Log.i(
@@ -730,6 +733,51 @@ open class WeChatReadService : AccessibilityService() {
             }
         } catch (_: Throwable) {
             android.util.Log.i("KfReadOnly", "SNAP log_failed")
+        }
+    }
+
+    /** 临时诊断：记录无障碍窗口列表及每个窗口根节点的结构，不记录任何文本/标题。 */
+    private fun logWindowListDiagnostic() {
+        try {
+            val ws = this.windows
+            android.util.Log.i("KfReadOnly", "SNAP windows count=" + (ws?.size ?: -1))
+            if (ws == null) return
+            for ((idx, w) in ws.withIndex()) {
+                val r = try { w.root } catch (_: Throwable) { null }
+                var titleLen = -1
+                try { titleLen = w.title?.length ?: -1 } catch (_: Throwable) {}
+                val head = "SNAP win idx=$idx id=${w.id} type=${w.type} active=${w.isActive} focused=${w.isFocused}" +
+                    " layer=${w.layer} rootNull=${r == null} titleLen=$titleLen"
+                android.util.Log.i("KfReadOnly", head)
+                if (r != null) {
+                    val b = try {
+                        val rect = Rect(); r.getBoundsInScreen(rect); rect
+                    } catch (_: Throwable) { null }
+                    val pkg = try { r.packageName?.toString() ?: "-" } catch (_: Throwable) { "-" }
+                    val cc = try { r.childCount } catch (_: Throwable) { -1 }
+                    val vis = try { r.isVisibleToUser } catch (_: Throwable) { false }
+                    android.util.Log.i(
+                        "KfReadOnly",
+                        "SNAP winroot idx=$idx cls=${shortClass(try { r.className?.toString() } catch (_: Throwable) { null })}" +
+                            " cc=$cc pkg=$pkg vis=$vis b=${b?.left},${b?.top},${b?.right},${b?.bottom}",
+                    )
+                    if (cc > 0) {
+                        try {
+                            val s = PageSnapshot.fromAccessibilityRoot(r, currentScreenRect(), maxNodes = 120)
+                            android.util.Log.i(
+                                "KfReadOnly",
+                                "SNAP winpeek idx=$idx nodes=${s.nodes.size} trunc=${s.truncated} maxDepth=" +
+                                    (s.nodes.maxOfOrNull { it.depth } ?: -1) +
+                                    " visible=${s.nodes.count { it.isVisibleToUser }} cc2=${s.nodes.count { it.childCount >= 2 }}",
+                            )
+                        } catch (_: Throwable) {
+                            android.util.Log.i("KfReadOnly", "SNAP winpeek idx=$idx failed")
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            android.util.Log.i("KfReadOnly", "SNAP windows failed")
         }
     }
 
