@@ -285,23 +285,25 @@ y=1516  x=1324  content-desc='旺仔小李头像'      ← 自己（屏幕右半
 `AccExptService.hasAccServiceInWhiteList()` 只放行服务端下发的白名单包名/签名（系统服务或签名命中）。我们的 `com.tencent.mm.assistant` 不在白名单，旧的“类名伪装成 SelectToSpeak”已经不够。
 `flagIncludeNotImportantViews`、`accessibilityDataSensitive=yes`、`isAccessibilityTool=true` 均无法解决（实测 `svcinfo flags=82`、`tool=true`、`rootSensitive=false`，仍为空）。
 
-**当前修复（08b9a18）**
+**当前修复（08b9a18 → bb2770a）**
 
 利用 `AccUtil.isAccessibilityEnabled()` 的另一条放行条件：**系统触摸探索模式已启用**。
 
 1. `accessibility_service_config.xml` 增加 `android:canRequestTouchExplorationMode="true"`（不声明 `canPerformGestures`，仍无手势/点击/输入 action）。
 2. `SelectToSpeakService.onServiceConnected()` 里给 `serviceInfo.flags` 加 `AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE`。
-3. 安装后需要**重新启用无障碍服务并重启一次微信**，微信进程才会按新的 touch exploration 状态判定；之后单聊识别恢复。
+3. `bb2770a`：在 `onServiceConnected()` 中调用 `setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, 全屏 Region)`。系统仍保持 `touchExplorationEnabled=true`（微信的放行判断依赖它），但把触摸事件按普通单指事件透传给应用，解决 08b9a18 实测“点悬浮球/页面要触摸两次才生效”的问题。该 API 是排除系统触摸探索的截流，不发送任何手势、点击或输入 action。
+4. 安装后需要**重新启用无障碍服务并重启一次微信**，微信进程才会按新的 touch exploration 状态判定；之后单聊识别恢复。若重新安装后荣耀 `iaware/trustsbase` 拦截服务自启（日志 `Service starting has been prevented by iaware or trustsbase`、`Bound services:{}`），先打开一次 `com.tencent.mm.assistant/.MainActivity` 再重设无障碍服务即可绑定。
 
 **验证**
 
 - `dumpsys accessibility`：`touchExplorationEnabled=true`，Bound capabilities 由 1 变为 3。
 - 同一个微信 8.0.81：单聊 `detect ok title_len=2 msgs=9` 稳定每轮成功；点悬浮球发出 `http code=200` 并 `overlay_shown`（面板正常打开，不再提示请先点进单聊页）。
 - 根节点从 `important=false visible=false cc=0` 恢复为 `important=true visible=true class=FrameLayout cc=3`。
+- `bb2770a` 实测：`adb input tap` 单次点击单聊行即进入并 `detect ok`；单次点击悬浮球（屏幕中心 `1102,1650`）连续 3 轮均直接 `http code=200` + `overlay_shown`，不再需要第二次触摸。
 
 **副作用与现场处理**
 
-- 开启后系统进入触摸探索模式（服务绑定期内）。实测 `adb input tap` 仍可打开单聊与点球；若现场觉得单指触摸行为变化，先记录现象再评估；该模式不是我们的手势 Action，仍保持 100% 只读。
+- 开启后系统进入触摸探索模式（服务绑定期内）。未加透传区域时用户实测需要两次触摸；`bb2770a` 已加全屏 `setTouchExplorationPassthroughRegion`，ADB 单次点击验证通过。若用户仍遇到需要两次触摸，先确认 `Bound services` 有服务、`touchExplorationEnabled=true`，并检查 `setTouchExplorationPassthroughRegion` 的调用是否被 API 31 版本门槛或异常吞掉；该模式仍不是我们的手势 Action，保持 100% 只读。
 - 荣耀安全中心在首次加载该能力时会跳到「病毒查杀 / 风险应用白名单」页面，并可能把 `SYSTEM_ALERT_WINDOW` 改成 `ignore`：表现为 `overlay_no_permission`、悬浮球消失。执行 `adb shell appops set com.tencent.mm.assistant SYSTEM_ALERT_WINDOW allow`，再回微信即可恢复（本次已恢复并验证面板能打开）。
 - 微信后续升级可能再次改变 `AccUtil.isAccessibilityEnabled()` 或白名单逻辑；如复发，先查 `/data/app/.../base.apk` 中 `accessibility.core` 类和 `needClearNodeInfo` 调用，而不是只怀疑 `ChatScreenDetector`。
 
