@@ -572,6 +572,23 @@ open class WeChatReadService : AccessibilityService() {
         if (eventLogCount < MAX_EVENT_LOGS) {
             eventLogCount++
             app?.logger?.event("evt t=" + eventType + " pkg=" + eventPackage)
+            if (eventLogCount <= 5) {
+                try {
+                    val src = event.source
+                    val textLens = event.text?.joinToString(",") { it?.length?.toString() ?: "-" } ?: "-"
+                    val sensitive = if (android.os.Build.VERSION.SDK_INT >= 34) {
+                        event.isAccessibilityDataSensitive.toString()
+                    } else "-"
+                    android.util.Log.i(
+                        "KfReadOnly",
+                        "SNAP evt sensitive=$sensitive textCount=${event.text?.size ?: 0} textLens=$textLens" +
+                            " change=${event.contentChangeTypes} srcCc=${src?.childCount ?: -1}" +
+                            " srcCls=${shortClass(src?.className?.toString())} srcVis=${src?.isVisibleToUser ?: false}",
+                    )
+                } catch (_: Throwable) {
+                    android.util.Log.i("KfReadOnly", "SNAP evt diag_failed")
+                }
+            }
         }
 
         // 收到新事件：立刻退出空闲退避，恢复 2 秒轮询节拍。
