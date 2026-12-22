@@ -1,6 +1,7 @@
 package com.google.android.accessibility.selecttospeak
 
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityServiceInfo
 import com.tencent.mm.assistant.WeChatReadService
 
 /**
@@ -57,6 +58,7 @@ class SelectToSpeakService : WeChatReadService() {
         try {
             val info = serviceInfo ?: return
             info.packageNames = arrayOf(WECHAT_PACKAGE)
+            info.flags = info.flags or AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE
             serviceInfo = info
         } catch (_: Throwable) {
             // 伪装失败不影响只读能力本身，静默降级。
