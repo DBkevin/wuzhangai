@@ -56,7 +56,7 @@ class SelectToSpeakService : WeChatReadService() {
     private fun applyDisguisePackageName() {
         try {
             val info = serviceInfo ?: return
-            info.packageNames = arrayOf(DISGUISED_PACKAGE_NAME, WECHAT_PACKAGE)
+            info.packageNames = arrayOf(WECHAT_PACKAGE)
             serviceInfo = info
         } catch (_: Throwable) {
             // 伪装失败不影响只读能力本身，静默降级。
