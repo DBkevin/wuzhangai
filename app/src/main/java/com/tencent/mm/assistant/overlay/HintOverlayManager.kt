@@ -1106,9 +1106,16 @@ class HintOverlayManager(
             list.addView(rowView(appContext.getString(R.string.overlay_empty_hint), null))
             return
         }
-        val items = hint.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-        if (items.isEmpty()) {
+        val rawItems = hint.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        // 2026-12-23 按现场要求不再展示本地中枢归属（首加微信开发）；后端 Hint 仍保留该行，
+        // 但只在展示层隐藏，避免“中枢归属不要”后“跟进话术”里又出现同一条本地归属。
+        val items = rawItems.filterNot { it.startsWith("归属：") }
+        if (rawItems.isEmpty()) {
             list.addView(rowView(hint, null))
+            return
+        }
+        if (items.isEmpty()) {
+            list.addView(rowView(appContext.getString(R.string.overlay_empty_hint), null))
             return
         }
         val visibleCount = minOf(items.size, MAX_VISIBLE_HINT_ROWS)
@@ -1188,12 +1195,8 @@ class HintOverlayManager(
         archive.hisDevelopName?.takeIf { it.isNotBlank() }?.let {
             wrap.addView(rowView(appContext.getString(R.string.overlay_asset_his_develop_fmt, it), null))
         }
-        if (archive.seats.isNotEmpty()) {
-            val seats = archive.seats.joinToString(" · ") { seat ->
-                appContext.getString(R.string.overlay_seat_fmt, roleLabel(seat.role), seat.name)
-            }
-            wrap.addView(rowView(appContext.getString(R.string.overlay_asset_seats_fmt, seats), null))
-        }
+        // 2026-12-23 按现场要求：不再展示本地「中枢归属」（首加微信开发）；
+        // 只保留岚时当前开发人，本地 seats 字段仅保留协议兼容，不在 UI 渲染。
         val deposit = archive.depositBalance?.takeIf { it.isNotBlank() } ?: "0"
         wrap.addView(rowView(appContext.getString(R.string.overlay_asset_points_fmt, archive.availablePoints, deposit), null))
         archive.phoneMask?.takeIf { it.isNotBlank() }?.let {

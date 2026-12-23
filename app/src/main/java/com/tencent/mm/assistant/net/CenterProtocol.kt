@@ -204,7 +204,8 @@ data class ArchiveCard(
      * 岚时档案当前开发人（岚时 `BELONG.develop`）。
      *
      * 与本地 `seats`（中枢归属席位/首加微信开发）语义不同，单独展示；
-     * 旧中控不下发时为 null，保持向后兼容。
+     * 2026-12-23 起 UI 不再展示本地中枢归属，`seats` 字段仅保留协议兼容；
+     * 旧中控不下发本字段时为 null，保持向后兼容。
      */
     val hisDevelopName: String? = null,
 )
