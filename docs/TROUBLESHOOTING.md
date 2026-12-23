@@ -298,6 +298,38 @@ y=1516  x=1324  content-desc='旺仔小李头像'      ← 自己（屏幕右半
 
 ---
 
+## 坑 10：荣耀长时间熄屏后助手“自动掉”（PowerGenie sleep clean）
+
+**现象**：用了一段时间、尤其手机长时间熄屏待机后，发现助手/悬浮球不在了；不是 App 报错弹窗，也不是微信 `no_container`。
+
+**确认方式（只读）**
+
+```powershell
+& $adb -s $dev shell dumpsys activity exit-info com.tencent.mm.assistant
+```
+
+本机 2026-12-23 查到的历史退出记录（原文）：
+
+- `ApplicationExitInfo #5`：`timestamp=2026-12-22 23:09:48`，`pid=15553`，`reason=10 (USER REQUESTED) / subreason=21 (FORCE STOP)`；
+  `description=stop com.tencent.mm.assistant due to from pid 3244 (system) iAwareF[PowerGenie sleep clean] 20533617ms`
+  → **荣耀省电精灵 PowerGenie 在长时间熄屏后强制停止助手**（约 5 小时 42 分后；不是 crash/ANR，不是 MIUI cgroup 冻结）。
+- `ApplicationExitInfo #4`：`2026-12-23 13:38:21`，`iAwareF[SystemManagerSwipeUp]`
+  → 这是用户从最近任务上划/清理时被系统杀，不是自动掉线；排查时不要混为一谈。
+- 每次 `adb install -r` 后常见：
+  - `killDueToPackageUpdate`（安装更新，正常）；
+  - 接着 `com.hihonor.systemmanager:security_scan` 的 `FORCE STOP`（荣耀安全扫描，装完要等它结束再开无障碍；不是定时掉线）；
+  - 若 `Bound services:{}` 且日志有 `Service starting has been prevented by iaware or trustsbase`：按坑 9 / 事故文档 §8.3，打开一次助手 `MainActivity` 再重设无障碍。
+
+**已做缓解**
+
+- `adb shell dumpsys deviceidle whitelist +com.tencent.mm.assistant`（本机 2026-12-23 17:38 已加，`dumpsys deviceidle whitelist | grep assistant` 可见 `user,com.tencent.mm.assistant,10282`）。
+- 还需要用户在荣耀「应用启动管理 / 应用耗电管理」里把「客服只读助手」设为**手动管理**并允许自启动、关联启动、后台活动（不同 MagicOS 版本入口名称略有差异）；不要把助手从最近任务上划掉（`SystemManagerSwipeUp` 会直接杀进程）。
+- 2026-12-23 17:34:44 起熄屏待机实测（每 20 秒采样到文件 `.runtime/a11y_monitor.csv`）：`Dozing` 状态下持续 `Bound services` 有助手、`touchExplorationEnabled=true`、`pid=29992`、`accessibility_enabled=1`、`SYSTEM_ALERT_WINDOW=allow` 多分钟无变化。历史 `PowerGenie sleep clean` 是数小时级事件，短时熄屏不会复现，不能代替退出记录判断。
+
+**掉线后的恢复**：重新打开一次助手 `MainActivity`（或系统设置里开关一次「选择朗读内容」）→ 确认 `Bound services` 有服务、`touchExplorationEnabled=true` → 必要时重启微信；若 `SYSTEM_ALERT_WINDOW` 被荣耀改成 `ignore`（`overlay_no_permission`），按坑 9 恢复 allow。**再次出现时先看 `dumpsys activity exit-info` 的 `description` 再判断原因**。
+
+---
+
 ## 附：诊断日志速查表
 
 日志 TAG：`KfReadOnly`。开关：设置页「本地日志」。

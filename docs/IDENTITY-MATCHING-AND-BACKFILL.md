@@ -299,7 +299,20 @@
 
 ## 9. 2026-12-23 跨仓修复记录（App 侧）
 
-1. **双口径展示落地**：`ArchiveCard` 新增可选字段 `his_develop_name`（`CenterProtocol.kt`），App 在「档案与资产」卡单独展示「岚时开发人：…」；本地 `seats` 保留并明确标为「中枢归属：…」，二者不再共用模糊的「归属」标签；旧中控缺省该字段时保持向后兼容。
+1. **双口径展示落地**：`ArchiveCard` 新增可选字段 `his_develop_name`（`CenterProtocol.kt`），App 在「档案与资产」卡单独展示「岚时开发人：…」；本地 `seats` 保留并明确标为「中枢归属：…」，二者不再共用模糊的「归属」标签；旧中控缺省该字段时保持向后兼容。*（2026-12-23 17:xx 用户要求「中枢归属这个不要」，该行已于 §10 移除展示；`seats` 字段仅保留协议兼容。）*
 2. **三类缺失项显式补录**：`CenterResponse` 新增可选字段 `pending_wx` / `pending_wx_mask` / `pending_developer`；`HintOverlayManager` 新增 `SupplementWxUi`、`SupplementDeveloperUi` 纯辅助对象，补录面板在现有手机号补录外渲染微信号/岚时开发人按钮。所有按钮仅在员工主动点击时触发，统一复用 `mutationInFlight` 单飞锁与 `requestSeq` / `isWechatForeground` 离屏防过期；按钮文案只展示脱敏值，绝不渲染 `session_cached` 哨兵。
 3. **反馈协议补齐**：`CandidateFeedback` 新增可选 `linked_title` 序列化，支持 `supplement_his_wx`（携带 `contact_wechat_id` 实际微信号或回传 `pending_wx` 哨兵由服务端缓存解析）与 `supplement_his_developer` 事件；所有写入仍只由显式点击触发，App 本地不落任何聊天/联系方式明文。
 4. **验证**：补充 JVM 单测覆盖新字段解析、旧中控缺省兼容、哨兵不泄露到按钮文案及反馈字段序列化；通过本地静态零写入扫描（0 命中）与 GitHub Actions 云端 `assembleDebug` + `testDebugUnitTest`。
+
+---
+
+## 10. 2026-12-23 第二轮：按现场要求移除「中枢归属」展示
+
+用户看过 `261215131429` 的新版双口径卡片后明确要求：**「中枢归属这个不要」**。
+
+- **App 改动（commit `9ee3f3b`，GitHub Actions run `51297644249`）**：
+  - `HintOverlayManager.assetView()` 不再渲染 `archive.seats`，即去掉「中枢归属：开发[孔鹏程]」行；仅保留「岚时开发人：李贝贝」。
+  - `appendHintRows()` 过滤 `归属：` 开头的旧本地归属摘要行，避免「跟进话术」tab 又重新显示同一条中枢归属。
+  - `ArchiveCard.seats` / 后端 `his_develop_name` 字段均保留，仅做展示层隐藏，保持旧版中控/旧版 App 协议兼容；未改数据库，也未覆盖本地 `hub_customer_belongs`。
+- **保留项**：`跟进话术` 中的保护期提示 `⚠️【保护期档案·归属开发：孔鹏程】请勿重复建档` 是防重复建档告警（由 `protectionNotice` 生成），不是「中枢归属」字段，且本地主档为 `public_pool`，暂未要求隐藏；如现场要求也不显示该保护提示，需单独确认业务口径。
+- **真机验证**：新 APK 覆盖安装后，打开 `261215131429` 单聊点悬浮球——档案卡显示 `岚时开发人：李贝贝`，不再出现 `中枢归属`；`跟进话术` tab 不再出现普通 `归属：…` 行，保护期提示仍在。单聊识别 `detect ok title_len=16 msgs=9` 正常。
