@@ -200,6 +200,13 @@ data class ArchiveCard(
     val remainDeductSummary: List<RemainDeductItem> = emptyList(),
     /** TRI-02：夜间 AI 沟通摘要（最多 140 字，中控已做手机号脱敏）。 */
     val aiSummaryBrief: String? = null,
+    /**
+     * 岚时档案当前开发人（岚时 `BELONG.develop`）。
+     *
+     * 与本地 `seats`（中枢归属席位/首加微信开发）语义不同，单独展示；
+     * 旧中控不下发时为 null，保持向后兼容。
+     */
+    val hisDevelopName: String? = null,
 )
 
 data class Candidate(
@@ -229,6 +236,12 @@ data class CenterResponse(
     val pendingPhone: String? = null,
     val pendingMask: String? = null,
     val phoneSlot: String? = null,
+    /** 可一键补录的微信号（`session_cached` 哨兵值或明文，仅内存回传）。 */
+    val pendingWx: String? = null,
+    /** 待补录微信号的脱敏展示值（按钮文案只用它，绝不展示哨兵）。 */
+    val pendingWxMask: String? = null,
+    /** 岚时开发人为空时下发的当前员工姓名，供员工显式点击补录开发人。 */
+    val pendingDeveloper: String? = null,
 ) {
     companion object {
         /** 越界防御：候选最多 3 条，避免悬浮窗被超长内容撑爆。 */
@@ -325,6 +338,9 @@ data class CenterResponse(
                     pendingPhone = root.optStringOrNull("pending_phone")?.take(MAX_TEXT),
                     pendingMask = root.optStringOrNull("pending_mask")?.take(MAX_TEXT),
                     phoneSlot = root.optStringOrNull("phone_slot")?.take(MAX_TEXT),
+                    pendingWx = root.optStringOrNull("pending_wx")?.take(MAX_TEXT),
+                    pendingWxMask = root.optStringOrNull("pending_wx_mask")?.take(MAX_TEXT),
+                    pendingDeveloper = root.optStringOrNull("pending_developer")?.take(MAX_TEXT),
                 )
             } catch (_: Exception) {
                 null
@@ -441,6 +457,7 @@ data class CenterResponse(
                 hisBound = obj.optBoolean("his_bound", false),
                 remainDeductSummary = parseRemainDeduct(obj.optJSONArray("remain_deduct_summary")),
                 aiSummaryBrief = obj.optStringOrNull("ai_summary_brief")?.take(MAX_AI_SUMMARY),
+                hisDevelopName = obj.optStringOrNull("his_develop_name")?.take(MAX_TEXT),
             )
         }
 
@@ -509,6 +526,8 @@ data class CandidateFeedback(
     val wechatId: String? = null,
     /** T5-P0-2：当前账号本人昵称（双开防串号；向后兼容可选字段）。 */
     val selfNickname: String? = null,
+    /** 资料页来源会话标题（补录反馈定位会话用；向后兼容可选字段）。 */
+    val linkedTitle: String? = null,
 ) {
     fun toJson(): String {
         val root = JSONObject()
@@ -522,6 +541,7 @@ data class CandidateFeedback(
         root.put("accepted", accepted)
         root.put("ts", ts)
         root.put("event", event ?: JSONObject.NULL)
+        root.put("linked_title", linkedTitle ?: JSONObject.NULL)
         root.put("source_one", sourceOne ?: JSONObject.NULL)
         root.put("source_two", sourceTwo ?: JSONObject.NULL)
         root.put("contact_wechat_id", contactWechatId ?: JSONObject.NULL)

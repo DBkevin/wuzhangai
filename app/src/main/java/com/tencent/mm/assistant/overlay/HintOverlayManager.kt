@@ -62,9 +62,15 @@ object OperatorChannelRules {
  * WP-29 T3：补录按钮只允许展示脱敏号；回传中控的哨兵值绝不渲染成按钮文案。
  */
 object SupplementPhoneUi {
+    private const val SESSION_SENTINEL = "session_cached"
+
     fun displayMask(response: CenterResponse): String? {
         val raw = response.pendingPhone?.takeIf { it.isNotBlank() } ?: return null
-        return response.pendingMask?.takeIf { it.isNotBlank() } ?: maskPhone(raw)
+        val provided = response.pendingMask?.takeIf { it.isNotBlank() && it != SESSION_SENTINEL }
+        if (provided != null) return provided
+        // 只有哨兵、没有脱敏值时不渲染按钮文案，避免把 session_cached 暴露成掩码。
+        if (raw == SESSION_SENTINEL) return null
+        return maskPhone(raw)
     }
 
     fun feedbackPhone(response: CenterResponse): String? =
@@ -72,6 +78,35 @@ object SupplementPhoneUi {
 
     private fun maskPhone(phone: String): String =
         if (phone.length >= 7) phone.take(3) + "****" + phone.takeLast(4) else phone
+}
+
+/**
+ * 待补录微信号按钮的纯展示逻辑：
+ *   * 只在 `pending_wx` 存在时可用；
+ *   * 文案只展示 `pending_wx_mask`，绝不把 `session_cached` 哨兵渲染成可见文本；
+ *   * 回传时才原样携带 `pending_wx`（哨兵或明文）供服务端解析。
+ */
+object SupplementWxUi {
+    private const val SESSION_SENTINEL = "session_cached"
+
+    fun displayMask(response: CenterResponse): String? {
+        if (response.pendingWx.isNullOrBlank()) return null
+        return response.pendingWxMask
+            ?.takeIf { it.isNotBlank() && it != SESSION_SENTINEL }
+    }
+
+    fun feedbackWx(response: CenterResponse): String? =
+        response.pendingWx?.takeIf { it.isNotBlank() }
+}
+
+/** 待补录岚时开发人：提取可安全展示的 `pending_developer`。 */
+object SupplementDeveloperUi {
+    private const val SESSION_SENTINEL = "session_cached"
+
+    fun displayName(response: CenterResponse): String? =
+        response.pendingDeveloper
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != SESSION_SENTINEL }
 }
 
 /**
@@ -986,8 +1021,16 @@ class HintOverlayManager(
                         response.archive != null -> {
                             list.addView(assetView(response))
                             appendHintRows(list, response)
+                            if (hasAnySupplement(response)) {
+                                list.addView(phonePanel(response))
+                            }
                         }
-                        else -> appendHintRows(list, response)
+                        else -> {
+                            appendHintRows(list, response)
+                            if (hasAnySupplement(response)) {
+                                list.addView(phonePanel(response))
+                            }
+                        }
                     }
                 }
 
@@ -1130,6 +1173,9 @@ class HintOverlayManager(
             archive.vipGrade?.takeIf { it.isNotBlank() }?.let {
                 wrap.addView(rowView(appContext.getString(R.string.overlay_asset_vip_fmt, it), null))
             }
+            archive.hisDevelopName?.takeIf { it.isNotBlank() }?.let {
+                wrap.addView(rowView(appContext.getString(R.string.overlay_asset_his_develop_fmt, it), null))
+            }
             val deposit = archive.depositBalance?.takeIf { it.isNotBlank() } ?: "0"
             wrap.addView(rowView(appContext.getString(R.string.overlay_asset_points_fmt, archive.availablePoints, deposit), null))
             return wrap
@@ -1138,6 +1184,9 @@ class HintOverlayManager(
         wrap.addView(rowView(appContext.getString(R.string.overlay_asset_name_fmt, archive.name), null))
         archive.vipGrade?.takeIf { it.isNotBlank() }?.let {
             wrap.addView(rowView(appContext.getString(R.string.overlay_asset_vip_fmt, it), null))
+        }
+        archive.hisDevelopName?.takeIf { it.isNotBlank() }?.let {
+            wrap.addView(rowView(appContext.getString(R.string.overlay_asset_his_develop_fmt, it), null))
         }
         if (archive.seats.isNotEmpty()) {
             val seats = archive.seats.joinToString(" · ") { seat ->
@@ -1196,39 +1245,76 @@ class HintOverlayManager(
         return wrap
     }
 
-    /** 一键补录岚时主/备手机号。 */
+    private fun hasAnySupplement(response: CenterResponse): Boolean =
+        SupplementPhoneUi.displayMask(response) != null ||
+            SupplementWxUi.feedbackWx(response) != null ||
+            SupplementDeveloperUi.displayName(response) != null
+
+    private fun supplementActionButton(
+        label: String,
+        background: Int,
+        onClick: (Button) -> Unit,
+    ): Button = Button(appContext).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(dp(8), dp(4), dp(8), dp(4))
+        setTextColor(Color.WHITE)
+        setBackgroundColor(background)
+        setOnClickListener { onClick(this) }
+    }.also { registerMutationButton(it) }
+
+    /** 三类缺失项一键补录（手机号 / 微信号 / 岚时开发人；仅员工显式点击触发）。 */
     private fun phonePanel(response: CenterResponse): View {
         val wrap = LinearLayout(appContext).apply { orientation = LinearLayout.VERTICAL }
-        val mask = SupplementPhoneUi.displayMask(response)
-        if (mask == null) {
+        val phoneMask = SupplementPhoneUi.displayMask(response)
+        val wxPending = SupplementWxUi.feedbackWx(response)
+        val wxMask = SupplementWxUi.displayMask(response)
+        val developerName = SupplementDeveloperUi.displayName(response)
+        if (phoneMask == null && wxPending == null && developerName == null) {
             wrap.addView(rowView(appContext.getString(R.string.overlay_phone_none), null))
             return wrap
         }
-        val mainSlot = response.phoneSlot != "spare"
-        val label = appContext.getString(
-            if (mainSlot) R.string.overlay_btn_supplement_main_fmt else R.string.overlay_btn_supplement_spare_fmt,
-            mask,
-        )
-        val button = Button(appContext).apply {
-            text = label
-            textSize = 12f
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setTextColor(Color.WHITE)
-            setBackgroundColor(if (mainSlot) 0xFF1565C0.toInt() else 0xFF6A1B9A.toInt())
-            setOnClickListener {
-                sendSupplementFeedback(response, SupplementPhoneUi.feedbackPhone(response).orEmpty(), this, label)
-            }
+        if (phoneMask != null) {
+            val mainSlot = response.phoneSlot != "spare"
+            val label = appContext.getString(
+                if (mainSlot) R.string.overlay_btn_supplement_main_fmt else R.string.overlay_btn_supplement_spare_fmt,
+                phoneMask,
+            )
+            wrap.addView(
+                supplementActionButton(label, if (mainSlot) 0xFF1565C0.toInt() else 0xFF6A1B9A.toInt()) { button ->
+                    sendSupplementFeedback(response, EVENT_SUPPLEMENT_PHONE, button, label)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
         }
-        // 切 Tab 重建补录页时若 mutationInFlight=true，register 会立即把新按钮置为禁用。
-        registerMutationButton(button)
-        wrap.addView(
-            button,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-        )
-        wrap.addView(rowView(appContext.getString(R.string.overlay_phone_conflict_tip), null))
+        if (wxPending != null) {
+            val label = if (wxMask != null) {
+                appContext.getString(R.string.overlay_btn_supplement_wx_fmt, wxMask)
+            } else {
+                appContext.getString(R.string.overlay_btn_supplement_wx)
+            }
+            wrap.addView(
+                supplementActionButton(label, 0xFF00695C.toInt()) { button ->
+                    sendSupplementFeedback(response, EVENT_SUPPLEMENT_WX, button, label)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+        if (developerName != null) {
+            val label = appContext.getString(R.string.overlay_btn_supplement_developer_fmt, developerName)
+            wrap.addView(
+                supplementActionButton(label, 0xFF4527A0.toInt()) { button ->
+                    sendSupplementFeedback(response, EVENT_SUPPLEMENT_DEVELOPER, button, label)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+        if (phoneMask != null) {
+            wrap.addView(rowView(appContext.getString(R.string.overlay_phone_conflict_tip), null))
+        }
         return wrap
     }
 
@@ -1241,7 +1327,7 @@ class HintOverlayManager(
 
     private fun sendSupplementFeedback(
         response: CenterResponse,
-        phone: String,
+        event: String,
         triggerBtn: Button? = null,
         originalLabel: String = "",
     ) {
@@ -1249,6 +1335,7 @@ class HintOverlayManager(
         val mutationToken = beginMutation(triggerBtn, originalLabel, appContext.getString(R.string.overlay_btn_submitting))
         val sessionKeySnapshot = currentSessionKey
         val titleSnapshot = lastTitle
+        val pageTypeSnapshot = expandedPageType ?: "chat"
         // T5-P0-1：仅使用与当前面板 sessionKey 完全一致的资料页上下文，绝不回传陈旧上下文。
         val context = profileContext?.takeIf {
             sessionKeySnapshot != null && it.sessionKey == sessionKeySnapshot
@@ -1258,16 +1345,26 @@ class HintOverlayManager(
             serviceAccountId = settings.serviceAccountId,
             deviceId = settings.deviceId,
             title = titleSnapshot,
-            label = "supplement_his_phone",
+            label = event,
             candidateIndex = 0,
             accepted = true,
             ts = System.currentTimeMillis(),
-            event = "supplement_his_phone",
-            contactWechatId = context?.contactWechatId,
+            event = event,
+            linkedTitle = context?.linkedTitle,
+            contactWechatId = if (event == EVENT_SUPPLEMENT_WX) {
+                context?.contactWechatId?.takeIf { it.isNotBlank() }
+                    ?: SupplementWxUi.feedbackWx(response)
+            } else {
+                context?.contactWechatId
+            },
             profileNickname = context?.profileNickname,
             profileTags = context?.profileTags ?: emptyList(),
             profileRegion = context?.profileRegion,
-            phone = phone,
+            phone = if (event == EVENT_SUPPLEMENT_PHONE) {
+                SupplementPhoneUi.feedbackPhone(response).orEmpty()
+            } else {
+                null
+            },
             wechatId = activeWechatId ?: settings.cachedWechatId.ifBlank { null },
             selfNickname = activeSelfNickname,
         )
@@ -1295,7 +1392,7 @@ class HintOverlayManager(
                 if (resp.action == CenterAction.SHOW_HINT) {
                     lastBadge = FloatingBallBadge.ARCHIVED
                 }
-                val shown = expandInternal(resp, sessionKeySnapshot, titleSnapshot, "chat")
+                val shown = expandInternal(resp, sessionKeySnapshot, titleSnapshot, pageTypeSnapshot)
                 finishMutation(mutationToken)
                 if (!shown) logger.event("supplement_expand_failed")
             }
@@ -1634,6 +1731,7 @@ class HintOverlayManager(
             accepted = true,
             ts = System.currentTimeMillis(),
             event = "create_his_dossier",
+            linkedTitle = context?.linkedTitle,
             sourceOne = channel.sourceOne,
             sourceTwo = channel.sourceTwo,
             contactWechatId = context?.contactWechatId ?: draft?.contactWechatId,
@@ -1887,5 +1985,9 @@ class HintOverlayManager(
 
         /** 单面板 hint 最大渲染行数，超出以「还有 X 条未显示」收尾。 */
         const val MAX_VISIBLE_HINT_ROWS = 40
+
+        private const val EVENT_SUPPLEMENT_PHONE = "supplement_his_phone"
+        private const val EVENT_SUPPLEMENT_WX = "supplement_his_wx"
+        private const val EVENT_SUPPLEMENT_DEVELOPER = "supplement_his_developer"
     }
 }

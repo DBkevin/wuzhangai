@@ -1,7 +1,7 @@
 # 身份匹配、缺失联系方式补录与「岚时开发人」接口复盘
 
 > 日期：2026-12-15
-> 状态：**复盘完成，待跨仓统一修复**（Android 侧已修复本轮暴露的 4 个问题；中控/岚时侧按 P0/P1 排期）
+> 状态：**复盘完成，待跨仓统一修复**（Android 侧已修复本轮暴露的 4 个问题；中控/岚时侧按 P0/P1 排期；2026-12-23 已落地 App 侧双口径开发人展示与三类显式补录，见 §9）
 > 关联代码：`D:\project\xiaochengxu\minishop\minishop-backend\internal\kf`、`internal\lanshi`、`D:\project\wuzhanai`
 
 ---
@@ -294,3 +294,12 @@
 4. 这次核对**不是微信 8.0.81 无障碍问题的新症状**，也不涉及顾客身份串档：主档唯一、his_user_id 一致、联系方式唯一、无重复主档/别名；是 §8 已记录但尚未实施的“岚时开发人显示口径”待办在真实顾客上的再次复现。
 
 **处理建议**：按 §8 的 P0 做“双口径并存”显示——保留并改名为「中枢首加微信开发：孔鹏程」，另加「岚时当前开发人：李贝贝」（从 `BELONG.develop` 实时读取、短超时降级），不要让“开发”一个标签同时承担两种含义；若业务决定“开发”只认岚时当前开发人，再按 P1 单独评审本地席位回刷规则，**禁止直接覆盖本地席位**。
+
+---
+
+## 9. 2026-12-23 跨仓修复记录（App 侧）
+
+1. **双口径展示落地**：`ArchiveCard` 新增可选字段 `his_develop_name`（`CenterProtocol.kt`），App 在「档案与资产」卡单独展示「岚时开发人：…」；本地 `seats` 保留并明确标为「中枢归属：…」，二者不再共用模糊的「归属」标签；旧中控缺省该字段时保持向后兼容。
+2. **三类缺失项显式补录**：`CenterResponse` 新增可选字段 `pending_wx` / `pending_wx_mask` / `pending_developer`；`HintOverlayManager` 新增 `SupplementWxUi`、`SupplementDeveloperUi` 纯辅助对象，补录面板在现有手机号补录外渲染微信号/岚时开发人按钮。所有按钮仅在员工主动点击时触发，统一复用 `mutationInFlight` 单飞锁与 `requestSeq` / `isWechatForeground` 离屏防过期；按钮文案只展示脱敏值，绝不渲染 `session_cached` 哨兵。
+3. **反馈协议补齐**：`CandidateFeedback` 新增可选 `linked_title` 序列化，支持 `supplement_his_wx`（携带 `contact_wechat_id` 实际微信号或回传 `pending_wx` 哨兵由服务端缓存解析）与 `supplement_his_developer` 事件；所有写入仍只由显式点击触发，App 本地不落任何聊天/联系方式明文。
+4. **验证**：补充 JVM 单测覆盖新字段解析、旧中控缺省兼容、哨兵不泄露到按钮文案及反馈字段序列化；通过本地静态零写入扫描（0 命中）与 GitHub Actions 云端 `assembleDebug` + `testDebugUnitTest`。
