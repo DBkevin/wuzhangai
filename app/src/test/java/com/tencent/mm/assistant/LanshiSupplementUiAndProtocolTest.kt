@@ -133,7 +133,7 @@ class LanshiSupplementUiAndProtocolTest {
         assertNull(parsed.pendingWxMask)
         assertNull(parsed.pendingDeveloper)
         assertNull(parsed.archive!!.hisDevelopName)
-        assertEquals("", parsed.archive!!.availablePoints)
+        assertEquals("0", parsed.archive!!.availablePoints)
     }
 
     // ------------------------------------------------------------ 补录按钮展示纯逻辑
