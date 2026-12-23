@@ -324,7 +324,7 @@ y=1516  x=1324  content-desc='旺仔小李头像'      ← 自己（屏幕右半
 
 - `adb shell dumpsys deviceidle whitelist +com.tencent.mm.assistant`（本机 2026-12-23 17:38 已加，`dumpsys deviceidle whitelist | grep assistant` 可见 `user,com.tencent.mm.assistant,10282`）。
 - 还需要用户在荣耀「应用启动管理 / 应用耗电管理」里把「客服只读助手」设为**手动管理**并允许自启动、关联启动、后台活动（不同 MagicOS 版本入口名称略有差异）；不要把助手从最近任务上划掉（`SystemManagerSwipeUp` 会直接杀进程）。
-- 2026-12-23 17:34:44 起熄屏待机实测（每 20 秒采样到文件 `.runtime/a11y_monitor.csv`）：`Dozing` 状态下持续 `Bound services` 有助手、`touchExplorationEnabled=true`、`pid=29992`、`accessibility_enabled=1`、`SYSTEM_ALERT_WINDOW=allow` 多分钟无变化。历史 `PowerGenie sleep clean` 是数小时级事件，短时熄屏不会复现，不能代替退出记录判断。
+- 2026-12-23 17:34:44 起熄屏待机实测约 10 分钟（17:34:44–17:44:48，每 20 秒采样，共 31 个采样点，文件 `.runtime/a11y_monitor.csv`）：`Dozing` 状态下持续 `Bound services` 有助手、`touchExplorationEnabled=true`、`pid=29992`、`accessibility_enabled=1`、`SYSTEM_ALERT_WINDOW=allow`，无异常行。历史 `PowerGenie sleep clean` 是数小时级事件，短时熄屏不会复现，不能代替退出记录判断。
 
 **掉线后的恢复**：重新打开一次助手 `MainActivity`（或系统设置里开关一次「选择朗读内容」）→ 确认 `Bound services` 有服务、`touchExplorationEnabled=true` → 必要时重启微信；若 `SYSTEM_ALERT_WINDOW` 被荣耀改成 `ignore`（`overlay_no_permission`），按坑 9 恢复 allow。**再次出现时先看 `dumpsys activity exit-info` 的 `description` 再判断原因**。
 
