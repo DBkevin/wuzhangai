@@ -270,3 +270,27 @@
 2. **P1 统一口径**：确认业务上「保护期/业绩归属」用本地首建档席位，还是跟随岚时 `belongDevelopId`；若让本地跟随岚时，需要改 `syncSeats(includeDevelop=false)` 的规则并写 `hub_customer_belong_logs` 审计，**不能直接覆盖**。
 3. **P1 文档修订**：`13-WP27` 中“展示岚时档案详情卡（开发/运营/顾问）”与当前实现的本地席位口径对齐；写清两者区别。
 4. **补充**：前面 §4 的 `UpdateDossierDeveloper`（写入岚时开发人）与本节「读对岚时开发人」是两件事，必须分别修复；只加写接口而不改显示，悬浮窗仍然会显示本地首建档人。
+
+---
+
+### 8.1 2026-12-23 复核案例：档案号 `261215131429`
+
+用户反馈「这个顾客开发对不上」后，按同一档案号做了只读核对（2026-12-23 11:40 左右，Asia/Shanghai）：
+
+| 口径 | 值 | 来源 |
+| --- | --- | --- |
+| 中枢主档 | `id=139519`、`customer_no=261215131429`、`his_user_id=23767979`、`stage=communicating`、`protect_status=public_pool`、`status=1` | `minishop.hub_customers` |
+| 中枢唯一归属席位 | `belong_role=develop`、`staff_name=孔鹏程`、`staff_id=NULL`、`assigned_by=wechat_mgr`、`assigned_at=2020-09-05 20:08:37` | `minishop.hub_customer_belongs`（无 belong_logs，也无 counselor/butler 等其他席位） |
+| 中枢主档时间 | `created_at=2026-11-27 17:44:59`，`updated_at=2026-12-16 14:11:00`，`last_followup_at=2020-09-05 20:08:37` | `minishop.hub_customers` |
+| **岚时当前开发人** | **`BELONG.develop=李贝贝`**；`GetDossierSnapshot(23767979)` 返回 `dossierNumber=261215131429`，Seats 仅 `role=develop, name=李贝贝` | 生产只读调用岚时 `/customerInfo` + `GetDossierSnapshot`（临时探针已删除，未写库） |
+| 岚时咨询记录（背景） | `dossierNumber=261215131429`、`registerDate=2026-12-15 15:45`、`counselorName=李贝贝`、`dossierSource=医美APP/美团` | `D:\project\数据分析\his_consult_2026_dec.jsonl`（12/18 导出） |
+| 当前员工表 | 李贝贝：`staff.id=10`、`status=active`；`staff` 表中查不到孔鹏程 | `minishop.staff`（17 人） |
+
+**结论**：这不是同一字段的两个来源打架，而是两个语义：
+
+1. `孔鹏程` 是 **2020-09-05 加微信时的历史员工/首加微信归属**；`hub_customer_belongs.develop` 在 2026-11-27 由 `wechat_mgr` 同步创建时按 `EmployeeName + addedAt` 写入；`assigned_by=wechat_mgr`、`assigned_at=2020-09-05` 与 `sync_worker.go` 的“新建本地档案写 develop 席位”逻辑一致。之后 `syncSeats(includeDevelop=false)` 回刷时刻意跳过 develop，本地主档虽在 2026-11-27 建立、12-16 更新，这个席位也不会跟随岚时变化。
+2. `李贝贝` 是 **岚时档案当前 `BELONG.develop`**（今天实时只读校验）；她也是 12-15 这条医美APP/美团咨询记录里的 `counselorName`。`staff` 表里她是 active 员工。
+3. 当前 `archiveCard()` / 员工端“所属开发”仍只读本地 `hub_customer_belongs`（本地唯一 develop 席位=孔鹏程），没有下发岚时当前开发人。线上二进制构建于 2026-12-20 23:00，未包含 `his_develop_name`/`his_seats` 字段；助手端也没有消费 `his_develop` 的代码。因此用户看到：**本地“所属开发/归属开发”= 孔鹏程，岚时“开发人”= 李贝贝**。
+4. 这次核对**不是微信 8.0.81 无障碍问题的新症状**，也不涉及顾客身份串档：主档唯一、his_user_id 一致、联系方式唯一、无重复主档/别名；是 §8 已记录但尚未实施的“岚时开发人显示口径”待办在真实顾客上的再次复现。
+
+**处理建议**：按 §8 的 P0 做“双口径并存”显示——保留并改名为「中枢首加微信开发：孔鹏程」，另加「岚时当前开发人：李贝贝」（从 `BELONG.develop` 实时读取、短超时降级），不要让“开发”一个标签同时承担两种含义；若业务决定“开发”只认岚时当前开发人，再按 P1 单独评审本地席位回刷规则，**禁止直接覆盖本地席位**。
